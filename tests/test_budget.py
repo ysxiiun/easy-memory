@@ -83,10 +83,11 @@ class BudgetTest(IsolatedTest):
         ledger = BudgetManager(con, cfg)
         ended = AT + 3000
         with transaction(con):
-            for i in range(3):
+            for i, error in enumerate(("E_PROVIDER_TRANSPORT", "E_PROVIDER_RESPONSE", "E_PROVIDER_TIMEOUT")):
                 work = job(con, i)
                 self.assertIsNone(ledger.reserve(work, AT + i * 1000, 30, 8))
-                ledger.settle(work, AT + (i + 1) * 1000, None, "E_PROVIDER_TIMEOUT")
+                ledger.settle(work, AT + (i + 1) * 1000, None, error)
+                self.assertEqual(ledger.circuit_state(AT + (i + 1) * 1000)["failures"], i + 1)
             fourth = job(con, 4)
             self.assertEqual(ledger.reserve(fourth, ended, 30, 8), "circuit_open")
         until = ended + 6 * 3600 * 1000
@@ -101,6 +102,29 @@ class BudgetTest(IsolatedTest):
             ledger.settle(fourth, until + 1, Usage(30, 8))
         self.assertEqual(ledger.circuit_state(until + 1), {"open": False, "failures": 0, "until": None})
         self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(4,)])
+
+    def test_candidate_rejections_reset_provider_failure_streak(self):
+        """
+        供应商正常回包但候选无效时保留用量及错误码，不延续供应商故障序列。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "qoder_cli"})
+        ledger = BudgetManager(con, cfg)
+        calls = (("E_PROVIDER_TRANSPORT", None, 1), ("E_PROVIDER_TIMEOUT", None, 2),
+                 *(("E_CANDIDATE_INVALID", Usage(30, 8), 0),) * 3)
+        with transaction(con):
+            for i, (error, usage, failures) in enumerate(calls):
+                at = AT + i * 1000
+                work = job(con, i)
+                self.assertIsNone(ledger.reserve(work, at, 30, 8))
+                ledger.settle(work, at + 1, usage, error)
+                self.assertEqual(ledger.circuit_state(at + 1), {"open": False, "failures": failures, "until": None})
+        self.assertIsNone(ledger.eligibility(AT + 5000, 30, 8))
+        self.assertEqual(self.ws.query("SELECT state,error_code FROM usage_ledger ORDER BY id"), [
+            ("unknown", "E_PROVIDER_TRANSPORT"), ("unknown", "E_PROVIDER_TIMEOUT"),
+            *(("settled", "E_CANDIDATE_INVALID"),) * 3,
+        ])
 
     def test_unlimited_budgets_account_for_overruns_without_blocking(self):
         """

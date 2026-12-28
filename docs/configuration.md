@@ -50,4 +50,4 @@ output_limit_field = "max_tokens"
 
 需要金额硬限制时，填写 `daily_cost_micro_cny` 或 `monthly_cost_micro_cny`，且必须配置正数 `input_micro_cny_per_million_tokens`、`output_micro_cny_per_million_tokens`。`1 CNY = 1,000,000 微元`；价格字段单位是每百万 token 的微元，计量会向上取整。价格不足时不会发请求。
 
-同一供应商及模型连续失败触发持久熔断，默认三次、六小时。`emem budget` 可看已用、预占、未知计费与剩余量，`emem status` 显示熔断截止和降级原因；`emem doctor` 检查已选择的供应商，不发试探请求。安全降级并成功处理规则事实时 CLI 仍退出 `0`，应查看 `fallback` 和 `reasons`，不能把退出码当作外部蒸馏已成功。
+同一供应商及模型只有连续出现 `E_PROVIDER_*` 调用故障才触发持久熔断，默认三次、六小时。供应商正常回包但候选校验失败时，`E_CANDIDATE_INVALID` 仍记录在用量账本和 `status.fallback_reasons`，但不计入连续故障，也不触发熔断。`emem budget` 可看已用、预占、未知计费与剩余量，`emem status` 显示熔断截止和降级原因；`emem doctor` 检查已选择的供应商，不发试探请求。安全降级并成功处理规则事实时 CLI 仍退出 `0`，应查看 `fallback` 和 `reasons`，不能把退出码当作外部蒸馏已成功。

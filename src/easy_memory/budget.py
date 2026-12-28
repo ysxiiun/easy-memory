@@ -102,10 +102,10 @@ class BudgetManager:
 
     def circuit_state(self, now: int) -> dict:
         """
-        以最新连续失败及结束时间判定当前供应商/模型是否熔断。
+        以最新连续供应商故障及结束时间判定熔断，候选校验失败中断连续计数。
 
         @param now 当前 UTC 毫秒。
-        @return 熔断标记、近期失败次数及恢复时间。
+        @return 熔断标记、近期供应商故障次数及恢复时间。
         """
         threshold = self.settings["failure_threshold"]
         rows = self.con.execute("""
@@ -114,7 +114,7 @@ class BudgetManager:
             """, (self.provider, self.model, threshold)).fetchall() if self.provider != "rule_only" else ()
         consecutive = 0
         for row in rows:
-            if not row["error_code"] or row["error_code"] == "E_BUDGET_OVERRUN":
+            if not (row["error_code"] or "").startswith("E_PROVIDER_"):
                 break
             consecutive += 1
         cutoff = None
@@ -236,7 +236,7 @@ class BudgetManager:
         @param job_id 已预占任务 ID。
         @param now 结束的 UTC 毫秒。
         @param usage 适配器确认的实际用量。
-        @param error 用于熔断判断的错误码。
+        @param error 如实记录的本次降级错误码。
         @return 无。
         """
         if usage is None:

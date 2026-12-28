@@ -212,7 +212,7 @@ class OpenAICompatibleTest(IsolatedTest):
         with HTTPStub() as server:
             paths = ("src／[id].tsx", "src/core.py(bak).txt", "`src/core.py copy.py`", "`src/core.py,old`",
                      "src/core.py,old", "src/core.py:old", '"src/core.py".bak', "'src/core.py'.tmp", "`src/core.py`.bak")
-            cfg, con = self.memory(budget={"failure_threshold": len(paths) + 1}, distill={
+            cfg, con = self.memory(distill={
                 "provider": "openai_compatible", "external_projects": ["fixture-project"],
                 "openai_compatible": self.settings(server, api_key_env=""),
             })
@@ -237,16 +237,21 @@ class OpenAICompatibleTest(IsolatedTest):
                          [(body, "rule_only") for body in bodies])
         self.assertEqual(self.ws.query("SELECT state,used_in,used_out,error_code FROM usage_ledger"),
                          [("settled", 42, 7, "E_CANDIDATE_INVALID")] * len(paths))
+        status = self.ws.call("status")[0]
+        self.assertEqual(status["fallback_reasons"], {"E_CANDIDATE_INVALID": len(paths)})
+        self.assertEqual(status["circuit"], {"open": False, "failures": 0, "until": None})
 
     def test_provider_accepts_supported_paths_with_chinese_punctuation_and_quotes(self):
         """
-        证据落库后仍保留中文句读和特殊文件名；受控供应商的合法候选正常入库。
+        证据落库后仍保留中文句读、特殊文件名和 Markdown 路径，合法候选正常入库。
 
         @return 无。
         """
         cases = (
             ("必须修改 src/core.py，并运行测试。", "必须修改 src/core.py"),
             ("必须修改 `src/core.py copy.py`。", "必须修改 `src/core.py copy.py`"),
+            ("Codex 高档须按 [文档.md](~/Documents/dev-spec/文档.md) 核对实付及实收。",
+             "用 Codex（gpt-6.3-astra / high）按 ~/Documents/dev-spec/文档.md 核对实付/实收"),
         )
         with HTTPStub() as server:
             cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],

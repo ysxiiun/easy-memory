@@ -75,6 +75,49 @@ class ValidationTest(IsolatedTest):
                         validate_candidates({"facts": invalid}, packet)
                     self.assertEqual(raised.exception.code, "E_CANDIDATE_INVALID")
 
+    def test_markdown_file_targets_support_literal_paths_from_cited_evidence(self):
+        """
+        从所引用的 Markdown 链接还原完整文件路径，远程链接不能为本地路径背书。
+
+        @return 无。
+        """
+        cases = (
+            ("文档.md", "~/Documents/dev-spec/文档.md", "~/Documents/dev-spec/文档.md", "~/Documents/dev-spec/文档.md"),
+            ("core.py", "file:///repo/src/core.py#L10-L20", "/repo/src/core.py", "[本地路径]"),
+            ("core.py", "src/core.py:123-456", "src/core.py", "src/core.py"),
+        )
+        for label, target, path, expected in cases:
+            with self.subTest(target=target):
+                packet = EvidencePacket("p_fixture", (Evidence("e1", "user", f"必须查阅 [{label}]({target})", 44),), 2)
+                valid = {"kind": "rule", "text": f"必须查阅 {path}", "evidence_ids": ["e1"]}
+                fact, = validate_candidates({"facts": [valid]}, packet)
+                self.assertEqual((fact.text, fact.evidence[0].event_id), (f"必须查阅 {expected}", 44))
+                for invented in (path + ":old", f"[查阅 {path}.bak]({target})"):
+                    with self.assertRaises(EmemError) as rejected:
+                        validate_candidates({"facts": [valid, {**valid, "text": f"必须查阅 {invented}"}]}, packet)
+                    self.assertEqual(rejected.exception.code, "E_CANDIDATE_INVALID")
+
+        packet = EvidencePacket("p_fixture", (
+            Evidence("e1", "user", "必须查阅 [示例](https://example.invalid/repo/src/core.py)", 44),
+        ), 2)
+        invented = {"kind": "rule", "text": "必须查阅 /repo/src/core.py", "evidence_ids": ["e1"]}
+        with self.assertRaises(EmemError) as rejected:
+            validate_candidates({"facts": [invented]}, packet)
+        self.assertEqual(rejected.exception.code, "E_CANDIDATE_INVALID")
+
+    def test_candidate_slash_shorthand_does_not_require_path_evidence(self):
+        """
+        模型档位、中文并列以及独立斜杠不参与文件路径防伪。
+
+        @return 无。
+        """
+        packet = EvidencePacket("p_fixture", (
+            Evidence("e1", "user", "使用 Codex 高档，核对实付、实收、输入、输出、提交及应用。", 44),
+        ), 2)
+        text = "使用 Codex（gpt-6.3-astra / high）核对实付/实收、输入/输出及上午实际发布的提交/应用，区分 A / B。"
+        fact, = validate_candidates({"facts": [{"kind": "rule", "text": text, "evidence_ids": ["e1"]}]}, packet)
+        self.assertEqual(fact.text, text)
+
     def test_paths_require_full_references_from_cited_evidence(self):
         """
         路径以完整字面量匹配；另一条未引用的证据也不能为候选背书。

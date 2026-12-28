@@ -10,7 +10,7 @@ import json
 import secrets
 
 from easy_memory.distill import distill
-from easy_memory.preprocess import build_packet, classify_sensitivity, sanitize_text
+from easy_memory.preprocess import build_packet, classify_sensitivity, extract_paths, sanitize_text
 from easy_memory.render import render_all
 from easy_memory.scan import scan
 from tests.fixtures.http_stub import HTTPStub
@@ -25,6 +25,41 @@ class PreprocessTest(IsolatedTest):
     @since 2026-12-28
     @author Easy Coding With Qoder
     """
+
+    def test_extract_paths_unwraps_markdown_file_targets(self):
+        """
+        Markdown 还原文件目标，只移除文件协议及明确的行号标记。
+
+        @return 无。
+        """
+        cases = (
+            ("见[火车票AI付-dev-spec.md](~/Documents/dev-spec/火车票AI付-dev-spec.md)。",
+             {"~/Documents/dev-spec/火车票AI付-dev-spec.md"}),
+            ("[核心](file:///repo/src/core.py#L10-L20)、[流程](src/flow.py:123-456)。",
+             {"/repo/src/core.py", "src/flow.py"}),
+            ("[核心](file:///repo/src/core.py#L10) 和 [边界](./src/edge.py:123)",
+             {"/repo/src/core.py", "./src/edge.py"}),
+            ("[原名](src/core.py(bak).txt) 和 [旧后缀](src/core.py:old) 和 [段落](src/core.py#L10-old)",
+             {"src/core.py(bak).txt", "src/core.py:old", "src/core.py#L10-old"}),
+            ("保留 src/[id](原版).tsx 和 src/[id](备份).tsx", {"src/[id](原版).tsx", "src/[id](备份).tsx"}),
+            ("[网页](http://example.invalid/src/core.py)、[网页](https://example.invalid/src/core.py)、"
+             "[线程](t3-thread://example/src/core.py)。", set()),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(extract_paths(text), expected)
+
+    def test_extract_paths_distinguishes_slash_prose_from_file_references(self):
+        """
+        过滤孤立斜杠和中文并列，但保留有明确路径结构的引用。
+
+        @return 无。
+        """
+        prose = 'Codex（gpt-6.3-astra / high）、实付/实收、上午实际发布的提交/应用、`输入/输出`、"A / B" 和 `/`。'
+        self.assertEqual(extract_paths(prose), set())
+        examples = {"./输入/输出", "../付款/退款", "~/目录/文档", "/目录/文档", "目录/文档.md", "src/core.py"}
+        self.assertEqual(extract_paths(prose + "、".join(sorted(examples))), examples)
+        self.assertEqual(extract_paths("不能用 src / fake.py 替代"), {"src / fake.py"})
 
     def test_cleaning_structures_before_evidence(self):
         """

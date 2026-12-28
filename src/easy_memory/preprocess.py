@@ -87,11 +87,22 @@ STRUCTURED = re.compile(
 )
 PERSONAL = re.compile(r"(?i)(?:/Users/[^/\s]+|/home/[^/\s]+|[A-Z]:[\\/]Users[\\/][^\\/\s]+)(?=[/\\\s]|$)")
 ENTITY = re.compile(r"(?<![\w./-])[A-Za-z_][A-Za-z0-9_-]*(?:(?:[.:/-])[A-Za-z0-9_][A-Za-z0-9_-]*)*(?![\w/-])")
-PATH_QUOTED = re.compile(r"""(["`]|(?<![a-z0-9])')([^\n]*?)\1|“([^”\n]*)”|‘([^’\n]*)’""", re.IGNORECASE | re.ASCII)
+PATH_WRAPPED = re.compile(
+    r"\[(?P<label>[^\[\]\n]*)\]\((?P<target>(?:[^\s()]|\([^\s()]*\))+)\)"
+    r"""|(?P<quote>["`]|(?<![A-Za-z0-9])')(?P<literal>[^\n]*?)(?P=quote)"""
+    r"|“(?P<double>[^”\n]*)”|‘(?P<single>[^’\n]*)’"
+)
 CJK_PUNCTUATION = "，。、；：！？（）【】《》〈〉“”‘’「」『』"
 NFKC_SPAN = re.compile(rf"[^{CJK_PUNCTUATION}]+")
 PATH_SEPARATOR = re.compile(rf"[\s{CJK_PUNCTUATION}]+")
 PATH_BRACKETS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+PATH_LINE_SUFFIX = re.compile(r"(?:#L[0-9]+(?:-L[0-9]+)?|:[0-9]+(?:-[0-9]+)?)\Z")
+PATH_CHINESE_PROSE = re.compile(rf"{CJK.pattern}(?:\s*/\s*{CJK.pattern})+")
+PATH_ATTACHED_SLASH = re.compile(r"(?<!\s)/|/(?!\s)")
+PATH_SPACED = re.compile(
+    rf"(?<![^\s{CJK_PUNCTUATION}])[A-Za-z0-9_@+.-]+[ \t]+/[ \t]+"
+    rf"[^/\s{CJK_PUNCTUATION}]+\.[A-Za-z0-9][^/\s{CJK_PUNCTUATION}]*(?=\Z|[\s{CJK_PUNCTUATION}])"
+)
 ABS_REFERENCE = re.compile(r"(?<![\w:./\\])(?:[A-Za-z]:[/\\]|/|~[/\\]|\.\.[/\\])[^\s`<>]+")
 
 
@@ -279,32 +290,70 @@ def _bare_path(token: str) -> str:
     return token
 
 
+def _path_literal(literal: str) -> str | None:
+    """
+    只比较本地文件引用，去掉文件协议和确定的行号后缀。
+
+    @param literal 已去除外部引用语法的字面量。
+    @return 保留文件名内部字符的路径，非路径返回 None。
+    """
+    if URL_REFERENCE.fullmatch(literal):
+        scheme, literal = literal.split("://", 1)
+        if scheme.lower() != "file":
+            return None
+    literal = PATH_LINE_SUFFIX.sub("", literal)
+    token = literal.strip()
+    if token == "/" or PATH_CHINESE_PROSE.fullmatch(token):
+        return None
+    if PATH_ATTACHED_SLASH.search(token) or PATH_SPACED.fullmatch(token):
+        return literal
+    return None
+
+
 def extract_paths(text: str) -> set[str]:
     """
-    提取完整的裸路径和引号路径，紧邻闭引号的后缀不单独切分。
+    提取 Markdown 文件目标、裸路径和引号路径，保留非行号后缀。
 
     @param text 待比较的候选正文或被引用证据。
     @return 统一字符宽度和路径分隔符后的路径集合，保留大小写。
     """
     text = normalize_visible_text(text).replace("\\", "/")
     paths, bare, start = set(), [], 0
-    for match in PATH_QUOTED.finditer(text):
-        quote_start, quote_end = match.span()
-        literal = match[2] or match[3] or match[4] or ""
-        if quote_start < start or "/" not in literal:
+    for match in PATH_WRAPPED.finditer(text):
+        ref_start, ref_end = match.span()
+        if ref_start < start:
+            continue
+        if match["target"] is not None:
+            prefix = text[start:ref_start]
+            # 同一字面量已有路径分隔符时，括号可能是文件名的一部分。
+            if "/" in PATH_SEPARATOR.split(prefix)[-1]:
+                continue
+            bare.append(prefix)
+            start = ref_end
+            if path := _path_literal(match["target"]):
+                paths.add(path)
+            if "/" in match["label"]:
+                paths.update(extract_paths(match["label"]))
             continue
 
-        bare.append(text[start:quote_start])
-        boundary = PATH_SEPARATOR.search(text, quote_end)
+        literal = match["literal"] or match["double"] or match["single"] or ""
+        if "/" not in literal:
+            continue
+        bare.append(text[start:ref_start])
+        boundary = PATH_SEPARATOR.search(text, ref_end)
         start = boundary.start() if boundary else len(text)
-        suffix = text[quote_end:start].rstrip(".,;:!?")
-        if quote_start and suffix == PATH_BRACKETS.get(text[quote_start - 1]):
+        suffix = text[ref_end:start].rstrip(".,;:!?")
+        if ref_start and suffix == PATH_BRACKETS.get(text[ref_start - 1]):
             suffix = ""
-        literal += suffix
-        paths.add(_bare_path(literal) if URL_REFERENCE.fullmatch(literal) else literal)
+        if path := _path_literal(literal + suffix):
+            paths.add(path)
 
     bare.append(text[start:])
-    paths.update(_bare_path(token) for token in PATH_SEPARATOR.split(" ".join(bare)) if "/" in token)
+    unwrapped = "\n".join(bare)
+    tokens = PATH_SEPARATOR.split(unwrapped)
+    # 两侧都留空格时，仍将带目录名和文件名的写法作为完整引用核对。
+    tokens.extend(match[0] for match in PATH_SPACED.finditer(unwrapped))
+    paths.update(path for token in tokens if "/" in token and (path := _path_literal(_bare_path(token))))
     return paths
 
 
