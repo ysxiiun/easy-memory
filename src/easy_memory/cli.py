@@ -17,7 +17,7 @@ from . import __version__
 from .budget import BudgetManager
 from .config import Config, init_home, load_config, managed_path, project_ignored, resolve_home
 from .database import connect_read, connect_write, transaction
-from .diagnostics import doctor, record_heartbeat, status
+from .diagnostics import distill_sync_error, doctor, record_heartbeat, status
 from .distill import distill
 from .errors import EmemError
 from .facts import add_fact, correct_fact, enabled_projects, forget_fact, register_project
@@ -27,11 +27,11 @@ from .models import Kind, ProjectRef
 from .render import render_all
 from .scan import scan
 from .schema import SCHEMA_VERSION
-from .search import resolve_project, search, show, timeline
+from .search import list_projects, recent, resolve_project, search, show, timeline
 from .sources.t3_reader import local_filesystem
 from .util import canonical_json, now_ms, parse_time
 
-READ_COMMANDS = {"search", "timeline", "show", "status", "budget", "doctor"}
+READ_COMMANDS = {"projects", "recent", "search", "timeline", "show", "status", "budget", "doctor"}
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -113,14 +113,21 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser = commands.add_parser("sync", help="依次采集、蒸馏及重建视图")
     sync_parser.add_argument("--limit", type=_integer(1, 1000), default=20, metavar="N")
 
+    projects = commands.add_parser("projects", help="按近期有效事实列出项目总览")
+    projects.add_argument("--since", metavar="TIME")
+    projects.add_argument("--limit", type=_integer(1, sys.maxsize), default=20, metavar="N")
+    projects.add_argument("--all", action="store_true", help="同时列出范围内没有有效事实的已登记项目")
+    latest = commands.add_parser("recent", help="浏览最近的有效事实，无需关键词")
+    latest.add_argument("-k", "--limit", type=_integer(1, 20), default=10, metavar="N")
     query = commands.add_parser("search", help="按文字、实体、项目及时间检索")
     query.add_argument("query", metavar="QUERY")
-    scope = query.add_mutually_exclusive_group()
-    scope.add_argument("--project", metavar="KEY")
-    scope.add_argument("--cwd", metavar="DIR")
-    query.add_argument("--kind", type=Kind, choices=tuple(Kind))
-    query.add_argument("--since", metavar="TIME")
-    query.add_argument("-k", type=_integer(1, 20), default=3, metavar="N")
+    query.add_argument("-k", dest="limit", type=_integer(1, 20), default=3, metavar="N")
+    for reader in (latest, query):
+        scope = reader.add_mutually_exclusive_group()
+        scope.add_argument("--project", metavar="KEY")
+        scope.add_argument("--cwd", metavar="DIR")
+        reader.add_argument("--kind", type=Kind, choices=tuple(Kind))
+        reader.add_argument("--since", metavar="TIME")
     near = commands.add_parser("timeline", help="查看同项目同日的相邻事实")
     near.add_argument("public_id", metavar="PUBLIC_ID")
     near.add_argument("--around", type=_integer(0, 10), default=2, metavar="N")
@@ -229,12 +236,14 @@ def sync(con, config: Config, now: int, *, limit: int = 20) -> dict:
         except EmemError as exc:
             stages[name] = {**exc.details.get(name, {}), "error": exc.code}
             failures.append(exc.code)
-    fallback = stages["distill"].get("fallback", 0)
-    circuit = BudgetManager(con, config).circuit_state(now_ms())["open"]
-    stages["degraded"] = bool(failures or fallback or circuit)
+    sync_at = now_ms()
+    reasons = stages["distill"].get("reasons", {})
+    sync_error = failures[0] if failures else distill_sync_error(reasons)
+    circuit = BudgetManager(con, config).circuit_state(sync_at)["open"]
+    stages["degraded"] = bool(sync_error or circuit or "circuit_open" in reasons)
     try:
-        record_heartbeat(config, scan_at=now if "error" not in stages["scan"] else None, sync_at=now_ms(),
-                         sync_error=failures[0] if failures else "rule_fallback" if fallback and not circuit else None)
+        record_heartbeat(config, scan_at=now if "error" not in stages["scan"] else None, sync_at=sync_at,
+                         sync_error=sync_error)
     except EmemError as exc:
         stages["heartbeat"] = {"error": exc.code}
         stages["degraded"] = True
@@ -260,18 +269,24 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
     config = load_config(home)
     dry = getattr(args, "dry_run", False)
     if name in READ_COMMANDS or dry:
-        since = parse_time(args.since, config.tz, relative_to=now) if name == "search" and args.since else 0
+        start = getattr(args, "since", None)
+        since = parse_time(start, config.tz, relative_to=now) if start is not None else 0
         with closing(connect_read(config.db)) as con:
             if name == "scan":
                 return scan(con, config, now, dry_run=True)
             if name == "distill":
                 return distill(con, config, now, limit=args.limit, dry_run=True)
-            if name == "search":
-                return search(con, config, args.query, now, project=args.project, cwd=args.cwd,
-                              kind=args.kind, since=since, limit=args.k)
+            if name == "projects":
+                return list_projects(con, config, now, since=since, limit=args.limit, include_empty=args.all)
+            if name in {"search", "recent"}:
+                filters = {"project": args.project, "cwd": args.cwd, "kind": args.kind, "since": since, "limit": args.limit}
+                if name == "recent":
+                    return recent(con, config, now, **filters)
+                return search(con, config, args.query, now, **filters)
             if name == "timeline":
                 return timeline(con, config, args.public_id, now, around=args.around)
             if name == "show":
+                con.execute("BEGIN")
                 return show(con, config, args.public_id, now, evidence_page=args.evidence_page)
             if name == "status":
                 return status(con, config, now)

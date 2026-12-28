@@ -14,7 +14,7 @@ from .models import CandidateFact, Evidence, EvidencePacket, Kind, Usage
 from .preprocess import extract_paths, sanitize_text
 from .util import conservative_units
 
-MAX_FACT_BYTES = 320
+MAX_FACT_BYTES = 800
 WRAPPER = re.compile(r"\A```(?:json)?[^\S\n]*\n(.*?)\n```\Z", re.DOTALL | re.IGNORECASE)
 
 

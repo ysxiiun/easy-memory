@@ -10,6 +10,7 @@ import re
 from ..models import EvidencePacket, Kind, Limits
 from ..preprocess import REDACTED
 from ..util import conservative_units, normalize_text
+from ..validation import MAX_FACT_BYTES
 from .base import ProviderResponse
 
 PATTERNS = (
@@ -49,7 +50,7 @@ def extract_explicit_statements(text: str):
         if (not sentence or REDACTED in sentence or sentence.endswith(("?", "？"))
                 or QUESTION.search(sentence) or UNDECIDED.search(sentence)):
             continue
-        if conservative_units(sentence) > 320:
+        if conservative_units(sentence) > MAX_FACT_BYTES:
             continue
 
         statement, whether, _ = sentence.partition("是否")

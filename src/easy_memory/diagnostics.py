@@ -76,6 +76,18 @@ def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int
         raise EmemError("E_STORAGE") from None
 
 
+def distill_sync_error(reasons: dict[str, int]) -> str | None:
+    """
+    区分留在本地的正常保护与应记录到同步心跳的蒸馏故障。
+
+    @param reasons 本轮任务各原因的计数，含废弃任务。
+    @return 首个实际故障；熔断由账本实时判断，不写入心跳。
+    """
+    local_or_obsolete = {"sensitive_evidence", "project_not_authorized", "E_CANDIDATE_INVALID",
+                         "snapshot_changed", "project_excluded", "circuit_open"}
+    return next((reason for reason in reasons if reason not in local_or_obsolete), None)
+
+
 def _sync_health(marker: dict, config: Config, now: int, circuit: dict) -> dict:
     """
     根据实际 sync 时点及熔断，区分从未同步、心跳超时、降级与健康。

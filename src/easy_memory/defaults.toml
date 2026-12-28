@@ -18,9 +18,9 @@ batch_size = 64
 provider = "rule_only"
 external_projects = []
 max_evidence = 12
-max_candidates = 4
-max_input_tokens = 6000
-max_output_tokens = 1024
+max_candidates = 12
+max_input_tokens = 12000
+max_output_tokens = 2048
 timeout_seconds = 60
 max_response_bytes = 262144
 

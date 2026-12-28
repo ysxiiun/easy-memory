@@ -7,6 +7,7 @@
 
 from unittest.mock import patch
 
+from easy_memory.distill import distill
 from easy_memory.errors import EmemError
 from easy_memory.scan import scan
 from easy_memory.sources.t3_sqlite import T3SQLiteAdapter
@@ -68,6 +69,32 @@ class ScanTest(IsolatedTest):
         self.assertEqual(scan(con, config, clock.value)["queued"], 1)
         self.assertEqual(scan(con, config, clock.move(1))["queued"], 0)
         self.assertEqual(self.ws.query("SELECT count(*) FROM distill_jobs"), [(1,)])
+
+    def test_distill_uses_newest_evidence_before_enqueue_time_with_id_tiebreak(self):
+        """
+        跨批次回填的旧会话排在后面；证据同刻优先较新的任务 ID。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        fixture = self.source()
+        now = AT + 1_500_000
+        fixture.thread("today-a", at=AT + 3000, text="今日第一项必须核对发布结果。")
+        fixture.thread("today-z", at=AT + 3000, text="今日第二项必须核对发布结果。")
+        scan(con, cfg, now)
+        self.assertEqual(scan(con, cfg, now + 1)["queued"], 2)
+        fixture.thread("backfill", at=AT, text="历史记录必须核对发布结果。")
+        scan(con, cfg, now + 2)
+        self.assertEqual(scan(con, cfg, now + 3)["queued"], 1)
+        query = """
+            SELECT s.thread_id,j.state FROM distill_jobs j JOIN sessions s ON s.id=j.session_id ORDER BY j.id
+        """
+        self.assertEqual(self.ws.query(query), [("today-a", "queued"), ("today-z", "queued"), ("backfill", "queued")])
+        tick = now + 4
+        self.assertEqual(distill(con, cfg, tick, limit=1, clock=lambda: tick)["facts_created"], 1)
+        self.assertEqual(self.ws.query(query), [("today-a", "queued"), ("today-z", "done"), ("backfill", "queued")])
+        self.assertEqual(distill(con, cfg, tick, limit=1, clock=lambda: tick)["facts_created"], 1)
+        self.assertEqual(self.ws.query(query), [("today-a", "done"), ("today-z", "done"), ("backfill", "queued")])
 
     def test_equal_timestamp_pages_late_changes_and_case_sensitive_edit(self):
         """

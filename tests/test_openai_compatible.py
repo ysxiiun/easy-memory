@@ -65,7 +65,7 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual(headers["Authorization"], "Bearer " + secret)
             self.assertEqual(headers["Content-Type"], "application/json")
             self.assertEqual((body["model"], body["stream"], body["max_completion_tokens"], body["temperature"]),
-                             ("fixture-model", False, 1024, 0.2))
+                             ("fixture-model", False, 2048, 0.2))
             self.assertNotIn("tools", body)
             self.assertNotIn(secret, json.dumps(body))
             self.assertEqual(json.loads(body["messages"][1]["content"])["evidence"][0]["id"], "e1")
@@ -128,6 +128,48 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual(distill(con, cfg, AT + 1_300_003)["reasons"], {"project_not_authorized": 1})
             self.assertEqual(server.requests, [])
             self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+
+    def test_sync_expected_fallbacks_keep_health_and_audit_reasons(self):
+        """
+        本地隐私与项目策略以及单次非法候选不报警，仍保留降级原因与计费记录。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        source = self.source()
+        at = time.time_ns() // 1_000_000 - 1_500_000
+        secret = secrets.token_hex(17)
+        cases = (("project_not_authorized", [], "发布必须校验白名单记录。", 0),
+                 ("sensitive_evidence", ["fixture-project"], f"发布必须校验敏感记录。\napi_key={secret}", 0),
+                 ("E_CANDIDATE_INVALID", ["fixture-project"], "发布必须校验原始记录。", 1))
+        with HTTPStub() as server:
+            response = json.loads(SUCCESS)
+            response["choices"][0]["message"]["content"] = '{"facts":[{"kind":"rule","text":"无依据","evidence_ids":["e99"]}]}'
+            server.body = json.dumps(response).encode()
+            expected_reasons = {}
+            for i, (reason, projects, text, calls) in enumerate(cases):
+                with self.subTest(reason=reason):
+                    source.thread(f"protected-{i}", text=text, at=at + i)
+                    w.configure(distill={"provider": "openai_compatible", "external_projects": projects,
+                                         "openai_compatible": self.settings(server, api_key_env="")})
+                    w.call("scan")
+                    sync = w.call("sync")[0]
+                    self.assertFalse(sync["degraded"])
+                    self.assertEqual(sync["distill"]["reasons"], {reason: 1})
+                    self.assertEqual((sync["distill"]["facts_created"], sync["distill"]["provider_calls"]), (1, calls))
+                    self.assertEqual(len(server.requests), calls)
+                    expected_reasons[reason] = 1
+                    status = w.call("status")[0]
+                    self.assertEqual((status["degraded"], status["sync"]["state"], status["sync"]["error"]),
+                                     (False, "healthy", None))
+                    self.assertEqual(status["fallback_reasons"], expected_reasons)
+                    for args in (("search", "发布"), ("projects",), ("recent",)):
+                        result, raw = w.call(*args)
+                        self.assertTrue(result["items"])
+                        self.assertNotIn("health_warning", result)
+                        self.assertNotIn(secret.encode(), raw)
+        self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger"), [("settled", "E_CANDIDATE_INVALID")])
 
     def test_sync_settles_truncated_responses_and_continues_through_render(self):
         """
@@ -229,6 +271,51 @@ class OpenAICompatibleTest(IsolatedTest):
 
         self.assertCountEqual(self.ws.query("SELECT body,origin,status FROM facts"),
                               [(candidate, "openai_compatible", "active") for _, candidate in cases])
+
+    def test_wider_defaults_keep_clean_evidence_and_twelve_candidates(self):
+        """
+        超过旧输入上限的真人证据仍完整外发，代码块和长日志清洗后不占额度。
+
+        @return 无。
+        """
+        with HTTPStub() as server:
+            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+                                           "openai_compatible": self.settings(server, api_key_env="")})
+            fixture = self.source()
+            thread = "large-clean-packet"
+            texts = [f"结算模块第 {i} 项决定采用 `src/core.py`，" + "核对使用边界。" * 40 for i in range(10)]
+            noise = "\n```\n" + "fixture-code-line\n" * 150 + "```\n"
+            noise += "2026-01-01 00:00:00 INFO fixture-log-line\n" * 160
+            run = fixture.thread(thread, text=texts[0] + noise)
+            for i, text in enumerate(texts[1:], 1):
+                fixture.message(f"review-{i}", thread, run, AT - 2, text)
+            now = AT + 1_300_000
+            scan(con, cfg, now)
+            self.assertEqual(scan(con, cfg, now + 1)["queued"], 1)
+            candidates = [f"结算模块第 {i} 项采用 `src/core.py`，" + "需保留对账记录。" * (1 if i else 25)
+                          for i in range(12)]
+            self.assertGreater(len(candidates[0].encode()), 320)
+            response = json.loads(SUCCESS)
+            response["choices"][0]["message"]["content"] = json.dumps({"facts": [
+                {"kind": "decision", "text": text, "evidence_ids": ["e1"]} for text in candidates
+            ]}, ensure_ascii=False)
+            server.body = json.dumps(response).encode()
+            result = distill(con, cfg, now + 2, clock=lambda: now + 2)
+            self.assertEqual((result["provider_calls"], result["facts_created"], result["reasons"]), (1, 12, {}))
+            request, = [entry[3] for entry in server.requests]
+            packet = json.loads(request["messages"][1]["content"])
+            self.assertEqual((packet["max_candidates"], request["max_tokens"]), (12, 2048))
+            self.assertCountEqual([e["text"] for e in packet["evidence"] if e["role"] == "user"], texts)
+            prompt = request["messages"][0]["content"]
+            for wording in ("800 UTF-8 字节", "中文", "路径字面量", "严格 JSON", "当前证据包的编号"):
+                self.assertIn(wording, prompt)
+            self.assertNotIn("fixture-code-line", request["messages"][1]["content"])
+            self.assertNotIn("fixture-log-line", request["messages"][1]["content"])
+            reserved, = self.ws.query("SELECT reserved_in,reserved_out FROM usage_ledger")
+            self.assertGreater(reserved[0], 6000)
+            self.assertLessEqual(reserved[0], 12000)
+            self.assertEqual(reserved[1], 2048)
+            self.assertCountEqual(self.ws.query("SELECT body FROM facts"), [(text,) for text in candidates])
 
     def test_symlink_path_exclusions_reach_preview_execution_search_and_views(self):
         """

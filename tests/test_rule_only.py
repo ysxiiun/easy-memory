@@ -117,6 +117,28 @@ class RuleOnlyTest(IsolatedTest):
         self.assertCountEqual(self.ws.query("SELECT kind,body FROM facts WHERE status='active'"), expected)
         self.assertEqual((result["facts_created"], result["provider_calls"]), (len(expected), 0))
 
+    def test_default_distill_keeps_twelve_candidates_and_full_eight_hundred_byte_rule(self):
+        """
+        默认本地链路接纳超过旧上限的正文和候选数，但不保存超上限长句。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        long_rule = "必须" + "核" * 263 + "\U00020000x"
+        self.assertEqual(len(long_rule.encode()), 800)
+        self.assertEqual(len((long_rule + "x").encode()), 801)
+        short_rules = [f"第 {i} 项必须登记。" for i in range(12)]
+        fixture = self.source()
+        fixture.thread("length", text=long_rule)
+        fixture.thread("overlength", text=long_rule + "x")
+        fixture.thread("count", text="".join(short_rules) + "第 13 项必须登记。")
+        now = AT + 1_300_000
+        scan(con, cfg, now)
+        self.assertEqual(scan(con, cfg, now + 1)["queued"], 3)
+        result = distill(con, cfg, now + 2, clock=lambda: now + 2)
+        self.assertEqual((result["facts_created"], result["provider_calls"]), (13, 0))
+        self.assertCountEqual(self.ws.query("SELECT body FROM facts"), [(long_rule,), *((body,) for body in short_rules)])
+
     def test_duplicate_direct_statements_survive_one_run_removal(self):
         """
         达到候选上限后仍绑定第二轮真人证据；撤回一轮不撤回事实。

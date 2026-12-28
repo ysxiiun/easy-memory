@@ -16,7 +16,7 @@ from .facts import VALID, enabled_projects, expire_facts
 from .util import DAY_MS, as_datetime, atomic_write, canonical_json, clip_bytes, conservative_units, iso_time
 
 L0_BUDGET = 256
-L0_FIXED = "工作记忆仅供参考。先 emem search，再 timeline 或 show。\n当前指令优先，重要结论复核。\n"
+L0_FIXED = "记忆仅供参考。概览：emem projects、emem recent；检索：emem search\n当前指令优先，重要结论复核。\n"
 PROJECT_KEY = re.compile(r"p_[0-9a-f]{20,64}\Z")
 DAY_FILE = re.compile(r"\d{4}-\d{2}-\d{2}\.md\Z")
 ESCAPE = re.compile(r"([`*_[\]()!#>|\\])")

@@ -91,15 +91,28 @@ def main() -> int:
         assert rendered["revision"] == rendered["rendered_revision"]
         for pattern in ("rules/L0.md", "views/daily/*.md", "views/projects/*/INDEX.md", "views/global/preferences.md"):
             assert list(w.home.glob(pattern)), pattern
-        assert len((w.home / "rules/L0.md").read_bytes()) <= 256
+        l0 = (w.home / "rules/L0.md").read_bytes()
+        assert len(l0) <= 256 and b"emem projects" in l0 and b"emem recent" in l0
+        overview, _ = run("projects", "--limit", "1")
+        project, = overview["items"]
+        assert project["project_name"] == "演示工程" and project["active_facts"] == 1 and project["kinds"] == {"rule": 1}
+        latest, raw = run("recent", "--project", project["project"], "--kind", "rule", "-k", "1")
+        item, = latest["items"]
+        assert item["project_name"] == project["project_name"] and item["origin"] == "rule_only" and len(raw) <= 12000
+        assert overview["health_warning"]["code"] == latest["health_warning"]["code"] == "never_synced"
         found, raw = run("search", "发布", "--cwd", str(w.project), "-k", "3")
-        assert len(raw) <= 600 and len(found["items"]) == 1
+        assert len(raw) <= 8000 and len(found["items"]) == 1
         assert found["health_warning"]["code"] == "never_synced"
-        original = found["items"][0]["public_id"]
+        match, = found["items"]
+        original = match["public_id"]
+        assert match == {k: v for k, v in item.items() if k != "origin"}
+        assert match["status"] == "active" and match["estimated_tokens"] > 0
         near, raw = run("timeline", original)
-        assert near["anchor"]["public_id"] == original and len(raw) <= 600
+        assert near["anchor"] == match and len(raw) <= 8000
         detail, raw = run("show", original)
-        assert detail["evidence"][0]["thread_id"] == "thread-01" and len(raw) <= 1200
+        assert detail["evidence"][0]["thread_id"] == "thread-01" and len(raw) <= 16000
+        assert detail["version_chain"] == [original] and not (detail["more_versions"] or detail["more_evidence"])
+        assert detail["project_name"] == project["project_name"]
         assert detail["body"] == "发布前必须保留检查记录"
         added = run("add", "发布前保留检查记录", "--kind", "rule", "--cwd", str(w.project))[0]["public_id"]
         replaced = run("correct", added, "发布前保留完整检查记录")[0]["new_id"]

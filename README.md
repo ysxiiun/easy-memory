@@ -1,6 +1,6 @@
 # easy-memory
 
-`easy-memory`（命令 `emem`）是面向多 Agent 的本机工作记忆引擎。它从本机 T3 主线程采集可复核的少量事实，默认在本地用确定性规则处理，独立保存在 SQLite 中。通过 `search → timeline → show` 按需取回历史约束、决策和交接事项，无需把整个记录重新塞进上下文。
+`easy-memory`（命令 `emem`）是面向多 Agent 的本机工作记忆引擎。它从本机 T3 主线程采集可复核的少量事实，默认在本地用确定性规则处理，独立保存在 SQLite 中。用 `projects` 和 `recent` 浏览项目与近期进展，再用 `search → timeline → show` 按需核查具体事实，无需把整个记录重新塞进上下文。
 
 ## 安装
 
@@ -19,15 +19,19 @@ emem --help
 
 首次使用 `emem init`。运行目录优先取 `--home DIR`、其次是 `EASY_MEMORY_HOME`、最后是 `~/.easy-memory`。初始化不会连接源库、调用供应商、装载调度器或覆写现有配置。请把运行目录放在源码树外。
 
-从当前项目按需查询：
+先看项目和近期事实，再按需验证：
 
 ```sh
+emem --json projects --since 30d
+emem --json recent --project "$PROJECT_KEY" --since 7d -k 10
 emem --json search '发布' --cwd . --kind rule --since 7d -k 3
 emem --json timeline "$FACT_ID"
 emem --json show "$FACT_ID"
 ```
 
-`FACT_ID` 是上一步结果中的 `public_id`。显式的 `--cwd` 要求能匹配已登记项目；也可用 `--project KEY`，全局偏好用 `--project global`。两者都不指定时，检索优先匹配当前项目，并可显示其他未禁用项目的结果，每条结果带项目归属。
+`PROJECT_KEY` 取自 `projects` 的 `project`，`FACT_ID` 取自事实的 `public_id`。`projects` 默认最多列 20 个项目，按最近有效事实时间排序；`--all` 包含范围内没有有效事实的已登记项目。`recent` 默认最多取 10 条，可用 `-k` / `--limit` 提高到 20；按生效时间排序，生效时间相差不到 1 小时时优先人工和外部蒸馏事实。`--since` 和返回的 `time` 仍以事实发生时间为准。
+
+显式 `--cwd` 要求匹配已登记项目；也可用 `--project KEY`，全局偏好用 `--project global`。两者均省略时，`recent` 浏览全部可见项目，`search` 也搜索全部可见项目但优先当前项目。`search`、`timeline`、`recent` 保留完整公开 ID、可读项目名、状态、估算 token 数和带时区的毫秒时间，只有超出安全上界才缩略摘要或减少条数。`show` 优先一页给出完整正文、版本链与证据定位。四个命令的 UTF-8 JSON 上界（含换行）依次为 8,000、8,000、12,000、16,000 字节；常驻 `L0.md` 仍不超过 256 个保守单位。
 
 有明确授权时才补录、纠偏或遗忘。以下为同一条事实的生命周期示例，用实际返回的 ID 替换变量：
 
@@ -37,7 +41,7 @@ emem --json correct "$FACT_ID" '发布前保留完整检查记录'
 emem --json forget "$NEW_FACT_ID"
 ```
 
-使用本机 T3 采集前，审阅运行目录中的 `config.toml`，确保 `source.path`、`source.local_roots` 和项目排除规则符合预期。用 `emem doctor` 检查能力，`emem scan --dry-run` 预览；明确启用后才执行 `emem sync`。新会话须满足默认 20 分钟闲置和至少两次独立稳定观察才会入队，第一次同步没有立即生成事实是预期行为。
+使用本机 T3 采集前，审阅运行目录中的 `config.toml`，确保 `source.path`、`source.local_roots` 和项目排除规则符合预期。用 `emem doctor` 检查能力，`emem scan --dry-run` 预览；明确启用后才执行 `emem sync`。新会话须满足默认 20 分钟闲置和至少两次独立稳定观察才会入队，第一次同步没有立即生成事实是预期行为。待蒸馏任务按证据时间从新到旧处理。
 
 ## 隐私与授权
 
@@ -50,11 +54,11 @@ emem --json forget "$NEW_FACT_ID"
 | 用途 | 命令 |
 | --- | --- |
 | 观察、蒸馏、渲染 | `emem scan [--dry-run]`、`emem distill [--dry-run] [--limit N]`、`emem render`、`emem sync [--limit N]` |
-| 查询与事实治理 | `emem search`、`emem timeline`、`emem show`、`emem add`、`emem correct`、`emem forget` |
+| 查询与事实治理 | `emem projects`、`emem recent`、`emem search`、`emem timeline`、`emem show`、`emem add`、`emem correct`、`emem forget` |
 | 后台健康与费用 | `emem status`、`emem doctor`、`emem budget` |
 | 生成调度配置 | `emem install-launchd` 仅预览，`emem install-launchd --apply` 只写 plist，不会装载 |
 
-`search` 在健康时不增加告警字段；若返回 `health_warning`，请结合 `emem status` 查看心跳、调度和熔断。`doctor` 不调用模型，`budget` 区分已结算与未知计费。源库暂不可读时不推进失败批次的游标；渲染失败时数据库事实保留，可修复文件路径或权限后重跑 `render`。
+`projects`、`recent` 和 `search` 仅在后台异常时附带 `health_warning`；可结合 `emem status` 核查心跳、调度和熔断。敏感证据、未授权项目和偶发候选校验失败走本地规则，不单独触发告警；具体原因仍可在 `status.fallback_reasons` 查到。`doctor` 不调用模型，`budget` 区分已结算与未知计费。源库暂不可读时不推进失败批次的游标；渲染失败时数据库事实保留，可修复文件路径或权限后重跑 `render`。
 
 开发验证只使用仓内临时目录、伪 T3、伪 Qoder 和 loopback HTTP：
 

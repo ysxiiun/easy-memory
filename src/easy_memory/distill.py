@@ -29,7 +29,9 @@ JOBS = """
 SELECT j.*,s.thread_id,s.digest AS session_digest,s.state AS session_state,
        p.id AS pid,p.source,p.external_id,p.project_key,p.name,p.root,p.enabled
 FROM distill_jobs j JOIN sessions s ON s.id=j.session_id JOIN projects p ON p.id=s.project_id
-WHERE j.state='queued' ORDER BY j.created_at,j.id LIMIT ?
+WHERE j.state='queued'
+ORDER BY coalesce((SELECT max(e.occurred_at) FROM job_events x JOIN source_events e ON e.id=x.event_id
+                   WHERE x.job_id=j.id),s.last_activity) DESC,j.id DESC LIMIT ?
 """
 
 

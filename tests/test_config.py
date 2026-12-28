@@ -73,7 +73,8 @@ class ConfigTest(IsolatedTest):
         w = self.ws
         w.call("init")
         cfg = load_config(w.home)
-        self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens), (6000, 1024))
+        self.assertEqual((cfg.limits.max_evidence, cfg.limits.max_candidates), (12, 12))
+        self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens), (12000, 2048))
         self.assertEqual(cfg.budget, {
             "daily_calls": 200, "monthly_calls": 3000,
             "daily_input_tokens": 0, "daily_output_tokens": 0,
@@ -82,6 +83,23 @@ class ConfigTest(IsolatedTest):
             "input_micro_cny_per_million_tokens": 0, "output_micro_cny_per_million_tokens": 0,
             "failure_threshold": 3, "cooldown_seconds": 21600,
         })
+
+    def test_distill_accepts_twenty_candidates_but_not_twenty_one(self):
+        """
+        扩大候选数上限不改变证据数限制，旧配置中的显式限额仍生效。
+
+        @return 无。
+        """
+        self.ws.call("init")
+        cfg = self.ws.configure(distill={"max_candidates": 20})
+        self.assertEqual(cfg.limits.max_candidates, 20)
+        prior = self.ws.configure(distill={"max_candidates": 4, "max_input_tokens": 6000, "max_output_tokens": 1024})
+        self.assertEqual((prior.limits.max_candidates, prior.limits.max_input_tokens, prior.limits.max_output_tokens),
+                         (4, 6000, 1024))
+        for overrides in ({"max_candidates": 21}, {"max_candidates": 0}, {"max_evidence": 13}):
+            with self.subTest(overrides=overrides), self.assertRaises(EmemError) as raised:
+                self.ws.configure(distill=overrides)
+            self.assertEqual(raised.exception.code, "E_CONFIG")
 
     def test_budget_caps_accept_zero_and_reject_negative_values(self):
         """

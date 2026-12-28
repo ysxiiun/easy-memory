@@ -44,7 +44,7 @@ class ValidationTest(IsolatedTest):
                 {"evidence_ids": ["e2"]}, {"evidence_ids": ["e1", "e1"]}, {"evidence_ids": [True]},
                 {"text": "必须修改 src/elsewhere.py"}, {"text": "必须读取 ../private.txt"},
                 {"text": "必须修改 src／fake.py"}, {"text": r"必须修改 src\fake.py"},
-                {"text": "甲" * 108}, {"text": False},
+                {"text": "甲" * 267}, {"text": False},
             )),
             '{"facts":[],"facts":[]}', '{"facts":NaN}', '{"facts":Infinity}', '{"facts":1e999}',
         ]
@@ -54,6 +54,26 @@ class ValidationTest(IsolatedTest):
             self.assertEqual(raised.exception.code, "E_CANDIDATE_INVALID")
         self.assertIsNone(validate_usage({"i": True, "o": 1}, "i", "o"))
         self.assertEqual(validate_usage({"i": 1, "o": 2}, "i", "o").output_tokens, 2)
+
+    def test_candidate_body_bytes_and_packet_count_are_hard_limits(self):
+        """
+        正好 800 字节可原样保留，超一字节或超一条候选均拒绝整包。
+
+        @return 无。
+        """
+        evidence = (Evidence("e1", "user", "发布须保留核对记录。", 44),)
+        for packet, maximum in ((EvidencePacket("p_fixture", evidence), 12),
+                                (EvidencePacket("p_fixture", evidence, 20), 20)):
+            with self.subTest(maximum=maximum):
+                texts = ["\U00020000" + "甲" * 264 + f"{i:04d}" for i in range(maximum + 1)]
+                self.assertTrue(all(len(text.encode()) == 800 for text in texts))
+                facts = [{"kind": "rule", "text": text, "evidence_ids": ["e1"]} for text in texts]
+                accepted = validate_candidates({"facts": facts[:maximum]}, packet)
+                self.assertEqual([item.text for item in accepted], texts[:maximum])
+                for invalid in (facts, [facts[0], {**facts[1], "text": texts[1] + "!"}]):
+                    with self.assertRaises(EmemError) as raised:
+                        validate_candidates({"facts": invalid}, packet)
+                    self.assertEqual(raised.exception.code, "E_CANDIDATE_INVALID")
 
     def test_paths_require_full_references_from_cited_evidence(self):
         """

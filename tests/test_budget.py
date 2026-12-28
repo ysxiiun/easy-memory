@@ -202,6 +202,7 @@ class BudgetTest(IsolatedTest):
             preview = w.call("distill", "--dry-run")[0]
             self.assertEqual(preview["estimated_provider_calls"], 1)
             self.assertEqual(preview["reasons"], {"evidence_already_reserved": 1})
+            self.assertEqual(w.call("distill", "--dry-run", "--limit", "1")[0]["estimated_provider_calls"], 1)
             resumed = w.call("distill")[0]
             self.assertEqual((resumed["provider_calls"], resumed["done"], resumed["fallback"]), (1, 1, 1))
             self.assertEqual(resumed["reasons"], {"evidence_already_reserved": 1})
@@ -266,14 +267,14 @@ class BudgetTest(IsolatedTest):
         @return 无。
         """
         start = AT + 1_500_000
-        cfg, con = self.queue_clock_jobs(start, 3, daily_input_tokens=6000, monthly_output_tokens=1100)
-        response = ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(6010, 1110))
+        cfg, con = self.queue_clock_jobs(start, 3, daily_input_tokens=6000, monthly_output_tokens=2200)
+        response = ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(6010, 2210))
         with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate",
                    return_value=response) as calls:
             first = distill(con, cfg, start, limit=1, clock=lambda: start)
             self.assertEqual((first["provider_calls"], first["done"], first["reasons"]), (1, 1, {}))
             caps = (("daily", "day", "input_tokens", 6000, 6010),
-                    ("monthly", "month", "output_tokens", 1100, 1110))
+                    ("monthly", "month", "output_tokens", 2200, 2210))
             for prefix, period, metric, cap, used in caps:
                 with self.subTest(period=period):
                     limited = self.ws.configure(distill=cfg.distill, budget={f"{prefix}_{metric}": cap})

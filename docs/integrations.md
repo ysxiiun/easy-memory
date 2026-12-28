@@ -25,7 +25,7 @@ emem status
 launchctl bootout "gui/$(id -u)/io.easy-memory.sync"
 ```
 
-调度日志在运行目录的 `logs/launchd.stdout.log` 和 `logs/launchd.stderr.log`，它们是个人运行数据，不应提交。`status` / `doctor` 显示 plist 存在性、可确认的装载状态与可读的最近退出码。`sync.state` 分为 `healthy`、`stale`、`never_synced`、`degraded`。没有同步记录、超过两倍周期、熔断或同步异常时，不要把历史检索结果误当成近期记录完整的证明。`search` 的轻量 `health_warning` 不代替调度检查；即使刚手动同步后健康，要确认自动任务仍需查看 `status`。
+调度日志在运行目录的 `logs/launchd.stdout.log` 和 `logs/launchd.stderr.log`，它们是个人运行数据，不应提交。`status` / `doctor` 显示 plist 存在性、可确认的装载状态与可读的最近退出码。`sync.state` 分为 `healthy`、`stale`、`never_synced`、`degraded`。没有同步记录、超过两倍周期、熔断或同步异常时，不要把历史检索结果误当成近期记录完整的证明。`projects`、`recent` 和 `search` 的轻量 `health_warning` 不代替调度检查；即使刚手动同步后健康，要确认自动任务仍需查看 `status`。项目无外发授权、敏感证据留在本地、单次候选校验未通过属于预期保护，仍记录于 `status.fallback_reasons`，不单独触发同步告警。
 
 ## 主控 AGY 与子 Agent 洁净室
 
@@ -35,9 +35,12 @@ launchctl bootout "gui/$(id -u)/io.easy-memory.sync"
 
 ## 渐进检索与故障恢复
 
-1. `emem --json search QUERY`：优先缩小到当前项目和适用的 `--kind`、`--since`，默认三条。若显式当前目录不匹配，不自动跨项目扩大范围。
-2. `emem --json timeline "$FACT_ID"`：只有需要前因后果时才读同项目、同自然日邻域，已失效版本不能当现行规范。
-3. `emem --json show "$FACT_ID"`：只有需要核验原子正文、版本或证据定位时才展开，接续用 `--evidence-page N`；不要自动打开全部源会话或视图。
+1. `emem --json projects [--since TIME] [--limit N] [--all]`：开放式问题先看项目名、有效事实数量与最新时间。再用 `emem --json recent [--project KEY] [-k 10]` 看近况，按 `project_name` 组织汇报；仅在排查或治理时提供 `project`、`public_id`。
+2. `emem --json search QUERY`：有明确术语时，用 `--cwd` 或 `--project` 和适用的 `--kind`、`--since` 缩小范围，默认三条。显式作用域未匹配，不自动跨项目扩大范围。
+3. `emem --json timeline "$FACT_ID"`：只有需要前因后果时才读同项目、同自然日邻域，已失效版本不能当现行规范。
+4. `emem --json show "$FACT_ID"`：只有需要核验原子正文、版本或证据定位时才展开。默认合页，`more_versions` 或 `more_evidence` 为真时才按需用 `--evidence-page N` 继续；不要自动打开全部源会话或视图。
+
+`search` / `timeline`、`recent`、`show` 的最终 UTF-8 JSON 含换行分别不超过 8,000、12,000、16,000 字节。前三者正常返回完整摘要和元数据；只有超限时才缩略摘要或减少条数，并标记 `truncated`。保留完整公开 ID、项目名、状态、估算 token 数和带时区的毫秒时间。
 
 源错误 (`E_SOURCE_*`)：运行 `doctor` 复核库路径、投影和一致只读能力；不要强行复制活动 WAL 或改写源库。`E_BUSY`：已有写命令在运行，等其结束后再按需重试。`E_RENDER`：先从 `status` 检查视图修订，修正受管目标路径或权限后执行 `render`，不用重做已提交事实。`E_NOT_FOUND`：核对作用域或 ID，不要自行补造历史。熔断期间继续使用本地规则并用 `budget` 核对，不绕过账号或限额重发。
 

@@ -192,7 +192,7 @@ def validate_config(home: Path, raw: dict) -> Config:
         prefix, separator, body = pattern.partition(":")
         if separator and (prefix not in {"id", "name", "path"} or not body):
             raise EmemError("E_CONFIG", field="source.ignore_projects")
-    if distill["provider"] not in PROVIDERS or not (distill["max_evidence"] <= 12 and distill["max_candidates"] <= 4):
+    if distill["provider"] not in PROVIDERS or not (distill["max_evidence"] <= 12 and distill["max_candidates"] <= 20):
         raise EmemError("E_CONFIG", section="distill")
     if distill["timeout_seconds"] > 600 or distill["max_response_bytes"] > 16_777_216:
         raise EmemError("E_CONFIG", section="distill")

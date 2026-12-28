@@ -154,7 +154,7 @@ class EvidencePacket:
 
     evidence: tuple[Evidence, ...]
 
-    max_candidates: int = 4
+    max_candidates: int = 12
 
     sensitive: bool = False
 
@@ -238,11 +238,11 @@ class Limits:
 
     max_evidence: int = 12
 
-    max_candidates: int = 4
+    max_candidates: int = 12
 
-    max_input_tokens: int = 6000
+    max_input_tokens: int = 12000
 
-    max_output_tokens: int = 1024
+    max_output_tokens: int = 2048
 
     timeout_seconds: int = 60
 
