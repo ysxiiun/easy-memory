@@ -1,0 +1,16 @@
+.easy-coding/
+.emem-*/
+.easy-memory/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+*.sqlite*
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+.DS_Store

@@ -1,0 +1,378 @@
+"""
+验证账期、一次性预占、未知计费和跨进程持久熔断。
+
+@since 2026-12-28
+@author Easy Coding With Qoder
+"""
+
+import json
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+from easy_memory.budget import BudgetManager
+from easy_memory.database import connect_read, transaction
+from easy_memory.distill import distill
+from easy_memory.distillers.base import ProviderError, ProviderResponse
+from easy_memory.models import Usage
+from easy_memory.scan import scan
+from easy_memory.util import now_ms
+from tests.fixtures.http_stub import HTTPStub
+from tests.support import AT, IsolatedTest
+
+
+def job(con, ordinal: int) -> int:
+    """
+    用独立 SQL 构造最小合法账本所有者，不替代生产预算函数。
+
+    @param con 本次合成记忆库的连接。
+    @param ordinal 伪任务编号。
+    @return 所建任务的主键。
+    """
+    con.execute("INSERT OR IGNORE INTO sessions VALUES(900,1,'fixture',0,0,0,'fixture',2,'ready')")
+    return con.execute("INSERT INTO distill_jobs(session_id,input_hash,snapshot_hash,state,created_at) VALUES(900,?,?,'running',?)",
+                       (str(ordinal), "snapshot", AT)).lastrowid
+
+
+class BudgetTest(IsolatedTest):
+
+    """
+    对账调用次数、期间、真实用量、持久状态和崩溃边界。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    def test_day_month_exact_remaining_and_unknown_usage(self):
+        """
+        额度刚好够可领取，超过一单位拒绝；未知用量保留跨日月占用。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "openai_compatible"}, budget={"daily_input_tokens": 10,
+                               "daily_output_tokens": 5, "monthly_calls": 1})
+        ledger = BudgetManager(con, cfg)
+        midnight = int(datetime(2026, 1, 31, tzinfo=UTC).timestamp() * 1000)
+        with transaction(con):
+            first = job(con, 1)
+            second = job(con, 2)
+            self.assertEqual(ledger.reserve(first, midnight - 1, 11, 5), "budget_exhausted")
+            self.assertIsNone(ledger.reserve(first, midnight - 1, 10, 5))
+            self.assertEqual(ledger.summarize(midnight - 1)["day"]["remaining"]["input_tokens"], 0)
+            self.assertEqual(ledger.summarize(midnight - 1)["day"]["reserved_calls"], 1)
+            ledger.settle(first, midnight, None)
+            self.assertEqual(ledger.reserve(first, midnight, 1, 1), "interrupted_request")
+            self.assertEqual(ledger.reserve(second, midnight, 1, 1), "budget_exhausted")
+            summary = ledger.summarize(midnight)
+            self.assertEqual(summary["day"]["calls"], 0)
+            self.assertEqual(summary["month"]["unknown_calls"], 1)
+            self.assertEqual(summary["month"]["input_tokens"], 10)
+            self.assertIsNone(ledger.reserve(second, midnight + 86_400_000, 1, 1))
+        self.assertEqual(ledger.summarize(midnight + 86_400_000)["month"]["calls"], 1)
+
+    def test_three_stable_failures_cooldown_model_isolation_and_overrun(self):
+        """
+        三次失败六小时熔断，重连后的标准时间边界和真实透支均可核对。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "openai_compatible", "openai_compatible": {"model": "fixture-a"}})
+        ledger = BudgetManager(con, cfg)
+        ended = AT + 3000
+        with transaction(con):
+            for i in range(3):
+                work = job(con, i)
+                self.assertIsNone(ledger.reserve(work, AT + i * 1000, 30, 8))
+                ledger.settle(work, AT + (i + 1) * 1000, None, "E_PROVIDER_TIMEOUT")
+            fourth = job(con, 4)
+            self.assertEqual(ledger.reserve(fourth, ended, 30, 8), "circuit_open")
+        until = ended + 6 * 3600 * 1000
+        with closing(connect_read(cfg.db)) as read:
+            again = BudgetManager(read, cfg)
+            self.assertTrue(again.circuit_state(until - 1)["open"])
+            self.assertFalse(again.circuit_state(until)["open"])
+        other = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible": {"model": "fixture-b"}})
+        self.assertFalse(BudgetManager(con, other).circuit_state(ended)["open"])
+        with transaction(con):
+            self.assertIsNone(ledger.reserve(fourth, until, 30, 8))
+            ledger.settle(fourth, until + 1, Usage(31, 9))
+            self.assertEqual(ledger.reserve(job(con, 5), until + 1, 1, 1), "E_BUDGET_OVERRUN")
+        self.assertEqual(ledger.summarize(until + 1)["day"]["settled_input_tokens"], 31)
+        self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(4,)])
+
+    def test_currency_requires_both_rates_and_rounds_up(self):
+        """
+        有金额门槛而价格不全拒绝外发；微元计算保守进位。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "qoder_cli"}, budget={"daily_cost_micro_cny": 1})
+        self.assertEqual(BudgetManager(con, cfg).eligibility(AT, 1, 1), "E_BUDGET_PRICE_MISSING")
+        cfg = self.ws.configure(distill={"provider": "qoder_cli"}, budget={"daily_cost_micro_cny": 1,
+                                "input_micro_cny_per_million_tokens": 500000,
+                                "output_micro_cny_per_million_tokens": 100000})
+        ledger = BudgetManager(con, cfg)
+        with transaction(con):
+            self.assertEqual(ledger.reserve(job(con, 1), AT, 2, 1), "budget_exhausted")
+            self.assertIsNone(ledger.reserve(job(con, 2), AT, 1, 1))
+        self.assertEqual(ledger.summarize(AT)["day"]["reserved_micro_cny"], 1)
+
+    def test_crash_after_actual_send_never_retries_exact_job(self):
+        """
+        令真实 CLI 在 stub 收到 HTTP 后中断，重启只走本地降级，不重复外发。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        self.source().thread(at=time.time_ns() // 1_000_000 - 1_500_000)
+        with HTTPStub() as server:
+            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+                                 "openai_compatible": {"base_url": server.base, "model": "fixture"}})
+            w.call("scan")
+            self.assertEqual(w.call("scan")[0]["queued"], 1)
+            before = w.snapshot()
+            self.assertEqual(w.call("distill", "--dry-run")[0]["estimated_provider_calls"], 1)
+            self.assertEqual(w.snapshot(), before)
+            self.assertEqual(server.requests, [])
+            self.crash_during_reserved_request(server)
+            recovered = w.call("distill")[0]
+            self.assertEqual(recovered["reasons"], {"interrupted_request": 1})
+            self.assertEqual(recovered["facts_created"], 1)
+            self.assertEqual(recovered["provider_calls"], 0)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger"), [("unknown", "E_PROVIDER_INTERRUPTED")])
+
+    def test_crash_then_new_snapshot_sends_only_new_evidence(self):
+        """
+        预占后进程中断，追加新轮并重复扫描；旧证据仅本地恢复。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        source = self.source()
+        at = time.time_ns() // 1_000_000 - 1_500_000
+        old, new = "旧版发布必须记录检查。", "新版发布必须验证清单。"
+        source.thread("append", at=at, text=old)
+        with HTTPStub() as server:
+            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+                                 "openai_compatible": {"base_url": server.base, "model": "fixture"}})
+            w.call("scan")
+            self.assertEqual(w.call("scan")[0]["queued"], 1)
+            self.crash_during_reserved_request(server)
+            source.add_run("append", ordinal=2, at=at + 1000, text=new)
+            source.update("append", at=at + 1000)
+            w.call("scan")
+            self.assertEqual(w.call("scan")[0]["queued"], 2)
+            self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger"), [("unknown", "E_PROVIDER_INTERRUPTED")])
+            preview = w.call("distill", "--dry-run")[0]
+            self.assertEqual(preview["estimated_provider_calls"], 1)
+            self.assertEqual(preview["reasons"], {"evidence_already_reserved": 1})
+            resumed = w.call("distill")[0]
+            self.assertEqual((resumed["provider_calls"], resumed["done"], resumed["fallback"]), (1, 1, 1))
+            self.assertEqual(resumed["reasons"], {"evidence_already_reserved": 1})
+            self.assertEqual(len(server.requests), 2)
+            for request, expected in zip(server.requests, (old, new)):
+                packet = json.loads(request[3]["messages"][1]["content"])
+                self.assertEqual([e["text"] for e in packet["evidence"] if e["role"] == "user"], [expected])
+            calls = w.query("""
+                SELECT u.state,e.message_id FROM usage_ledger u JOIN job_events x ON x.job_id=u.job_id
+                JOIN source_events e ON e.id=x.event_id ORDER BY u.id,x.seq
+                """)
+            self.assertEqual(calls, [("unknown", "append:user"), ("unknown", "append:reply"),
+                                     ("settled", "append:2:user"), ("settled", "append:2:reply")])
+            self.assertEqual(w.query("SELECT body,origin FROM facts"), [(old, "rule_only")])
+            self.assertEqual(w.call("scan")[0]["queued"], 0)
+
+    def crash_during_reserved_request(self, server):
+        """
+        仅中断本次测试启动且已发请求的子进程，保留真实预占事务。
+
+        @param server 正在运行的隔离 loopback 服务。
+        @return 无。
+        """
+        w = self.ws
+        server.hold = True
+        argv = [sys.executable, "-B", "-m", "easy_memory", "--home", str(w.home), "--json", "distill"]
+        with subprocess.Popen(argv, cwd=w.root, env=w.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(server.received.wait(5))
+                self.assertEqual(w.query("SELECT state FROM usage_ledger"), [("reserved",)])
+                self.assertEqual(w.query("SELECT state FROM distill_jobs"), [("running",)])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=5)
+                server.hold = False
+                server.release.set()
+
+    def queue_clock_jobs(self, start: int, count: int, **budget):
+        """
+        在固定批次起点前生成真实稳定任务，外部 I/O 由各用例隔离。
+
+        @param start 批次模拟开始时间。
+        @param count 独立会话数。
+        @param budget 覆盖的预算参数。
+        @return 真实配置与记忆库连接。
+        """
+        cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+                                       "openai_compatible": {"base_url": "http://127.0.0.1:1/v1", "model": "fixture"}},
+                               budget=budget)
+        source = self.source()
+        for i in range(count):
+            source.thread(f"clock-{i}", at=start - 1_400_000, text=f"发布前必须检查第 {i} 项。")
+        scan(con, cfg, start - 2)
+        self.assertEqual(scan(con, cfg, start - 1)["queued"], count)
+        return cfg, con
+
+    def test_cli_preview_checks_one_call_limit_and_static_provider_settings(self):
+        """
+        两个任务的预演只计划一笔允许的调用，错误配置均不计作调用。
+
+        @return 无。
+        """
+        w = self.ws
+        self.queue_clock_jobs(now_ms(), 2)
+        with HTTPStub() as server:
+            base = {"model": "fixture", "base_url": server.base}
+            cases = (("openai_compatible", base, 1, "budget_exhausted", 1),
+                     ("openai_compatible", {**base, "model": ""}, 0, "E_PROVIDER_CONFIG", 2),
+                     ("openai_compatible", {**base, "base_url": server.base + "?fixture=1"}, 0, "E_PROVIDER_CONFIG", 2),
+                     ("openai_compatible", {**base, "api_key_env": "EMEM_FIXTURE_MISSING"}, 0, "E_PROVIDER_KEY_MISSING", 2),
+                     ("qoder_cli", {"executable": str(w.root / "missing-executable")}, 0, "E_PROVIDER_EXECUTABLE", 2))
+            for provider, settings, expected, reason, count in cases:
+                with self.subTest(provider=provider, reason=reason):
+                    w.configure(distill={"provider": provider, "external_projects": ["fixture-project"], provider: settings},
+                                budget={"daily_calls": 1})
+                    before = w.snapshot()
+                    preview, _ = w.call("distill", "--dry-run")
+                    self.assertEqual((preview["selected"], preview["estimated_provider_calls"], preview["provider_calls"]),
+                                     (2, expected, 0))
+                    self.assertEqual(preview["reasons"], {reason: count})
+                    self.assertEqual(preview["budget"]["day"]["remaining"]["calls"], 1)
+                    self.assertEqual(w.snapshot(), before)
+            self.assertEqual(server.requests, [])
+
+    def test_preview_accumulates_each_day_and_month_metric_after_settlement(self):
+        """
+        日月的调用、输入、输出和费用分别可限制本批，实际余额不因预演改变。
+
+        @return 无。
+        """
+        w = self.ws
+        start = AT + 1_500_000
+        _, con = self.queue_clock_jobs(start, 3)
+        with HTTPStub() as server:
+            options = {"provider": "openai_compatible", "external_projects": ["fixture-project"],
+                       "openai_compatible": {"base_url": server.base, "model": "fixture"}}
+            rates = {"input_micro_cny_per_million_tokens": 1_000_000, "output_micro_cny_per_million_tokens": 1_000_000}
+            cfg = w.configure(distill=options, budget=rates)
+            settled = distill(con, cfg, start, limit=1, clock=lambda: start)
+            self.assertEqual(settled["provider_calls"], 1)
+            _, _, headers, body = server.requests[0]
+            request_in, max_out = int(headers["Content-Length"]), body["max_tokens"]
+            caps = (("calls", "calls", 1, 1), ("input_tokens", "input_tokens", 42, request_in),
+                    ("output_tokens", "output_tokens", 7, max_out), ("cost_micro_cny", "micro_cny", 49, request_in + max_out))
+            for prefix, period in (("daily", "day"), ("monthly", "month")):
+                for setting, metric, used, available in caps:
+                    with self.subTest(period=period, metric=metric):
+                        cfg = w.configure(distill=options, budget={**rates, f"{prefix}_{setting}": used + available})
+                        before = w.snapshot()
+                        with closing(connect_read(cfg.db)) as read:
+                            preview = distill(read, cfg, start + 1, dry_run=True)
+                            self.assertFalse(read.in_transaction)
+                        self.assertEqual((preview["selected"], preview["estimated_provider_calls"]), (2, 1))
+                        self.assertEqual(preview["reasons"], {"budget_exhausted": 1})
+                        self.assertEqual(preview["budget"][period]["remaining"][metric], available)
+                        self.assertEqual(w.snapshot(), before)
+            self.assertEqual(len(server.requests), 1)
+
+    def check_batch_boundary(self, midnight: int, *, month: bool):
+        """
+        第一笔跨界结束、第二笔消耗新账期额度、第三笔在新账期被拒绝。
+
+        @param midnight 被跨越的 UTC 午夜。
+        @param month 本例是否只有月调用数受限。
+        @return 无。
+        """
+        start = midnight - 1
+        cfg, con = self.queue_clock_jobs(start, 3, **{"monthly_calls" if month else "daily_calls": 1})
+        now, durations = start, iter((2000, 1000))
+
+        def receive(packet, limits):
+            """
+            在供应商边界推进可控时间并返回已确认的小额用量。
+
+            @param packet 真实准备好的证据包。
+            @param limits 真实执行使用的限制。
+            @return 合成成功响应。
+            """
+            nonlocal now
+            now += next(durations)
+            return ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(27, 6))
+
+        with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate", side_effect=receive) as calls:
+            result = distill(con, cfg, start, clock=lambda: now)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(result["reasons"], {"budget_exhausted": 1})
+        self.assertEqual(self.ws.query("SELECT started_at,ended_at FROM usage_ledger ORDER BY id"),
+                         [(start, midnight + 1999), (midnight + 1999, midnight + 2999)])
+        ledger = BudgetManager(con, cfg)
+        booked = "month" if month else "day"
+        self.assertEqual(ledger.summarize(start)[booked]["calls"], 1)
+        self.assertEqual(ledger.summarize(now)[booked]["calls"], 1)
+
+    def test_batch_day_boundary_uses_live_reservation_time(self):
+        """
+        同一自然月内，跨日批次按各实际开始时间记入日额度。
+
+        @return 无。
+        """
+        self.check_batch_boundary(int(datetime(2026, 1, 2, tzinfo=UTC).timestamp() * 1000), month=False)
+
+    def test_batch_month_boundary_uses_live_reservation_time(self):
+        """
+        月末批次在新自然月重新判断月调用上限。
+
+        @return 无。
+        """
+        self.check_batch_boundary(int(datetime(2026, 2, 1, tzinfo=UTC).timestamp() * 1000), month=True)
+
+    def test_batch_failure_cooldown_uses_latest_request_end(self):
+        """
+        不等时长的连续失败按序落账，熔断以最后实际请求结束为准。
+
+        @return 无。
+        """
+        start = AT + 1_500_000
+        cfg, con = self.queue_clock_jobs(start, 4)
+        now, durations = start, iter((2000, 1000, 500))
+
+        def fail(packet, limits):
+            """
+            在外部 I/O 边界模拟时长不同的发送后失败。
+
+            @param packet 真实准备好的证据包。
+            @param limits 真实执行使用的限制。
+            @return 无，该边界始终失败。
+            @throws ProviderError 本次请求已经发出但响应超时。
+            """
+            nonlocal now
+            now += next(durations)
+            raise ProviderError("E_PROVIDER_TIMEOUT")
+
+        with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate", side_effect=fail):
+            result = distill(con, cfg, start, clock=lambda: now)
+        self.assertEqual(result["provider_calls"], 3)
+        self.assertEqual(result["reasons"], {"E_PROVIDER_TIMEOUT": 3, "circuit_open": 1})
+        self.assertEqual(self.ws.query("SELECT started_at,ended_at,state FROM usage_ledger ORDER BY id"),
+                         [(start, start + 2000, "unknown"), (start + 2000, start + 3000, "unknown"),
+                          (start + 3000, start + 3500, "unknown")])
+        budget = BudgetManager(con, cfg)
+        cutoff = start + 3500 + 6 * 3600 * 1000
+        self.assertTrue(budget.circuit_state(cutoff - 1)["open"])
+        self.assertFalse(budget.circuit_state(cutoff)["open"])

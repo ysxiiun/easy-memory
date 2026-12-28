@@ -1,0 +1,260 @@
+"""
+只读存储、供应商、调度与同步心跳诊断。
+
+@since 2026-12-28
+@author Easy Coding With Qoder
+"""
+
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+
+from .budget import BudgetManager
+from .config import Config, managed_path
+from .database import check_features
+from .distillers import make_distiller
+from .distillers.base import ProviderError
+from .errors import EmemError
+from .facts import enabled_projects
+from .launchd import LABEL, launch_directory
+from .schema import schema_version
+from .sources import SOURCES
+from .util import DAY_MS, atomic_write, canonical_json, iso_time
+
+HEARTBEAT_FILE = "run/health.json"
+WARNINGS = {"never_synced": "未同步", "stale": "同步心跳超时", "degraded": "同步异常", "circuit_open": "外部蒸馏熔断"}
+
+
+def read_heartbeat(config: Config) -> dict:
+    """
+    读取小型原子心跳文件，损坏或缺失时不伪装成健康。
+
+    @param config 当前 Home 和时区。
+    @return 仅含已读到的心跳字段，通常为空或由后台命令保存。
+    """
+    try:
+        with managed_path(config.home, HEARTBEAT_FILE).open("rb") as stream:
+            payload = json.loads(stream.read(2048))
+        if type(payload) is not dict:
+            return {}
+        return {k: v for k, v in payload.items() if k in {"last_scan_at", "last_sync_at", "sync_error"}
+                and (type(v) is int and 0 <= v <= 253402214399999 or k == "sync_error" and type(v) is str and len(v) <= 40)}
+    except (ValueError, OSError, EmemError):
+        return {}
+
+
+def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int | None = None,
+                     sync_error: str | None = None) -> None:
+    """
+    由持写锁的后台命令原子更新进度，查询和预演绝不调用。
+
+    @param config 当前运行目录。
+    @param scan_at 最近一次成功 scan 的 UTC 毫秒。
+    @param sync_at 最近一次完成 sync 的 UTC 毫秒，包括受控失败。
+    @param sync_error sync 降级原因，None 会清除上次错误。
+    @return 无。
+    @throws EmemError 心跳文件无法保存。
+    """
+    marker = read_heartbeat(config)
+    if scan_at is not None:
+        marker["last_scan_at"] = scan_at
+    if sync_at is not None:
+        marker["last_sync_at"] = sync_at
+        if sync_error:
+            marker["sync_error"] = sync_error
+        else:
+            marker.pop("sync_error", None)
+    try:
+        atomic_write(managed_path(config.home, HEARTBEAT_FILE), (canonical_json(marker) + "\n").encode())
+    except (OSError, EmemError):
+        raise EmemError("E_STORAGE") from None
+
+
+def _sync_health(marker: dict, config: Config, now: int, circuit: dict) -> dict:
+    """
+    根据实际 sync 时点及熔断，区分从未同步、心跳超时、降级与健康。
+
+    @param marker 已加载心跳。
+    @param config 后台间隔和展示时区。
+    @param now UTC 毫秒。
+    @param circuit 当前供应商的轻量熔断信息。
+    @return 状态、时点及阈值。
+    """
+    previous = marker.get("last_sync_at")
+    tolerance = config.schedule["interval_seconds"] * 2
+    age = max(0, now - previous) if type(previous) is int else None
+    error = marker.get("sync_error")
+    state = ("never_synced" if age is None else "stale" if age > tolerance * 1000
+             else "degraded" if error or circuit["open"] else "healthy")
+    return {"state": state, "last_sync_at": iso_time(previous, config.tz), "age_seconds": age // 1000 if age is not None else None,
+            "stale_after_seconds": tolerance, "error": error}
+
+
+def health_warning(con, config: Config, now: int) -> dict | None:
+    """
+    仅用一次心跳读和当前供应商的有界账本查询，不探测 LaunchAgent 或来源库。
+
+    @param con search 已有的只读连接。
+    @param config 后台周期与选中蒸馏器配置。
+    @param now UTC 毫秒。
+    @return 一条计入输出预算的提示，健康时为空。
+    """
+    marker = read_heartbeat(config)
+    circuit = BudgetManager(con, config).circuit_state(now)
+    state = _sync_health(marker, config, now, circuit)["state"]
+    code = "circuit_open" if circuit["open"] and state == "degraded" else state
+    if code == "healthy":
+        return None
+    warning = {"code": code, "message": WARNINGS[code]}
+    if circuit["open"] and code != "circuit_open":
+        warning["circuit_open"] = True
+    return warning
+
+
+def _probe_launchctl(label: str) -> tuple[bool | None, int | None]:
+    """
+    只用 launchctl print 查询用户域中的服务，不装载或改变服务。
+
+    @param label 固定 LaunchAgent 标签。
+    @return 是否装载、上次退出码；无能力时返回未知。
+    """
+    if sys.platform != "darwin" or not Path("/bin/launchctl").is_file():
+        return None, None
+    try:
+        proc = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True,
+                              text=True, errors="replace", timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if proc.returncode:
+        return (False, None) if "could not find service" in proc.stderr.lower() else (None, None)
+    match = re.search(r"^\s*last exit code\s*=\s*(-?\d+)\b", proc.stdout, re.MULTILINE)
+    return True, int(match[1]) if match else None
+
+
+def check_scheduler(*, directory: Path | None = None,
+                    probe: Callable[[str], tuple[bool | None, int | None]] | None = None) -> dict:
+    """
+    只读确认 plist 是否存在、装载状态及上次退出码；测试可注入探针。
+
+    @param directory 用户级 plist 父目录覆盖，缺省使用当前 HOME。
+    @param probe 只读查询函数，缺省为系统 launchctl print。
+    @return 含安装/装载/退出状态的诊断对象。
+    """
+    target = directory or launch_directory()
+    path = target / (LABEL + ".plist")
+    present = not path.is_symlink() and path.is_file()
+    if probe is None and directory is None and sys.platform == "darwin":
+        # 登录域服务可以在 plist 被移除后继续运行；独立 HOME 不查询实际登录域。
+        try:
+            if Path(pwd.getpwuid(os.getuid()).pw_dir) == target.parent.parent:
+                probe = _probe_launchctl
+        except KeyError:
+            pass
+    loaded, last_exit = probe(LABEL) if probe is not None else (None, None)
+    state = "loaded" if loaded else "missing" if not present else "unavailable" if loaded is None else "not_loaded"
+    return {"plist_exists": present, "loaded": loaded, "last_exit_code": last_exit, "state": state}
+
+
+def check_provider(config: Config) -> dict:
+    """
+    静态校验已选择的供应商配置，不启动进程或发送请求。
+
+    @param config 当前设置。
+    @return 选中的供应商及稳定的可用性诊断。
+    """
+    provider = make_distiller(config)
+    error = None
+    try:
+        if provider.name == "qoder_cli":
+            provider.executable()
+        elif provider.name == "openai_compatible":
+            provider.key(provider.endpoint())
+        prices = config.budget
+        if provider.name != "rule_only" and (prices["daily_cost_micro_cny"] or prices["monthly_cost_micro_cny"]) and not (
+                prices["input_micro_cny_per_million_tokens"] and prices["output_micro_cny_per_million_tokens"]):
+            error = "E_BUDGET_PRICE_MISSING"
+    except ProviderError as exc:
+        error = exc.code
+    return {"name": provider.name, "available": error is None, "error": error,
+            "authorized_projects": len(config.distill["external_projects"])}
+
+
+def check_source(config: Config) -> dict:
+    """
+    用静态来源注册表验证受保护读取及所需 schema。
+
+    @param config 当前配置，不访问远端或其他 Agent 数据源。
+    @return 可序列化的来源诊断。
+    """
+    return asdict(SOURCES[config.source["adapter"]](config).check())
+
+
+def check_storage(con) -> dict:
+    """
+    以只读方式核验独立库完整性与外键。
+
+    @param con 当前 SQLite 只读连接。
+    @return 整体布尔状态、schema 及外键错误数。
+    """
+    check = con.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+    failures = len(con.execute("PRAGMA foreign_key_check").fetchall())
+    return {"ok": check and not failures, "schema_version": schema_version(con), "foreign_key_errors": failures}
+
+
+def status(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
+    """
+    获取数据库、队列、后台同步、调度和视图修订的只读摘要。
+
+    @param con 已初始化的只读连接。
+    @param config 当前配置。
+    @param now UTC 毫秒。
+    @param scheduler_probe 测试用的只读装载探针。
+    @return 可序列化的系统状态，不泄漏来源或模型正文。
+    """
+    revision, rendered = con.execute("SELECT revision,rendered FROM view_state WHERE id=1").fetchone()
+    facts = dict(con.execute("""
+        SELECT CASE WHEN status='active' AND expires_at<=? THEN 'expired' ELSE status END AS effective,count(*)
+        FROM facts GROUP BY effective
+        """, (now,)).fetchall())
+    jobs = dict(con.execute("SELECT state,count(*) FROM distill_jobs GROUP BY state").fetchall())
+    recent = dict(con.execute("SELECT reason,count(*) FROM distill_jobs WHERE state='fallback' GROUP BY reason").fetchall())
+    circuit = BudgetManager(con, config).circuit_state(now)
+    marker = read_heartbeat(config)
+    health = _sync_health(marker, config, now, circuit)
+    review = con.execute("""
+        SELECT count(*) FROM facts WHERE kind='preference' AND status='active' AND occurred_at<=?
+        """, (now - 180 * DAY_MS,)).fetchone()[0]
+    return {"schema_version": schema_version(con), "projects": len(enabled_projects(con, config)),
+            "sessions": con.execute("SELECT count(*) FROM sessions").fetchone()[0], "facts": facts, "jobs": jobs,
+            "last_scan_at": iso_time(marker.get("last_scan_at"), config.tz), "last_sync_at": health["last_sync_at"],
+            "sync": health, "scheduler": check_scheduler(probe=scheduler_probe), "circuit": circuit,
+            "preference_review_due": review,
+            "degraded": health["state"] != "healthy", "fallback_reasons": recent,
+            "views": {"revision": revision, "rendered_revision": rendered, "pending": revision != rendered}}
+
+
+def doctor(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
+    """
+    只读汇总 Python、SQLite、配置、本地来源、供应商和后台调度健康。
+
+    @param con 运行库只读连接。
+    @param config 当前已验证设置。
+    @param now UTC 毫秒。
+    @param scheduler_probe 可注入的只读调度探针。
+    @return 能力和诊断，并与 status 共用心跳口径。
+    """
+    snapshot = status(con, config, now, scheduler_probe=scheduler_probe)
+    sqlite = check_features()
+    storage, source, provider = check_storage(con), check_source(config), check_provider(config)
+    degraded = (snapshot["degraded"] or not storage["ok"] or source["error"] is not None
+                or not provider["available"] or not all(sqlite[name] for name in ("trigram", "unicode61", "json")))
+    return {"python": sys.version.split()[0], "sqlite": sqlite, "config": {"ok": True},
+            "storage": storage, "source": source, "provider": provider,
+            "scheduler": snapshot["scheduler"], "sync": snapshot["sync"], "circuit": snapshot["circuit"],
+            "views": snapshot["views"], "degraded": degraded}

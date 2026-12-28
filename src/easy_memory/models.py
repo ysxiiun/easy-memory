@@ -1,0 +1,264 @@
+"""
+采集、治理和蒸馏之间传递的不可变数据结构。
+
+@since 2026-12-28
+@author Easy Coding With Qoder
+"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+
+class Kind(StrEnum):
+
+    """
+    入库与检索共同支持的事实种类。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    DECISION = "decision"
+
+    TASK = "task"
+
+    PREFERENCE = "preference"
+
+    INCIDENT = "incident"
+
+    RULE = "rule"
+
+    NOTE = "note"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectRef:
+
+    """
+    来源项目标识、名称、已验证的根目录及排除原因。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    source: str
+
+    external_id: str
+
+    name: str
+
+    root: Path | None
+
+    excluded: str | None = None
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class SourceCursor:
+
+    """
+    按更新时间和线程 ID 排序的复合游标。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    high_at: int = 0
+
+    high_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMessage:
+
+    """
+    来源投影筛选后的消息及定位，正文尚未经过脱敏。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    message_id: str
+
+    run_id: str
+
+    ordinal: int
+
+    provider: str
+
+    role: str
+
+    occurred_at: int
+
+    source_updated: int
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+
+    """
+    同一只读快照中取得的线程、阻塞与符合来源约束的消息。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    thread_id: str
+
+    source_updated: int
+
+    last_activity: int
+
+    messages: tuple[SourceMessage, ...] = ()
+
+    busy: bool = False
+
+    excluded: str | None = None
+
+    markers: tuple[tuple, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+
+    """
+    任务固定编号及经过脱敏的正文，内库证据 ID 不外发。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    id: str
+
+    role: str
+
+    text: str
+
+    event_id: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class EvidencePacket:
+
+    """
+    蒸馏输入，项目仅用匿名 key，序列化不包含内库定位。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    project: str
+
+    evidence: tuple[Evidence, ...]
+
+    max_candidates: int = 4
+
+    sensitive: bool = False
+
+    def payload(self) -> dict[str, Any]:
+        """
+        构造允许传输的证据包，不序列化敏感分类或数据库标识。
+
+        @return 协议 v1 的 JSON 对象。
+        """
+        return {
+            "schema": 1,
+            "project": self.project,
+            "evidence": [{"id": e.id, "role": e.role, "text": e.text} for e in self.evidence],
+            "allowed_kinds": list(Kind),
+            "max_candidates": self.max_candidates,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateFact:
+
+    """
+    严格校验后可提交的事实及证据映射。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    kind: Kind
+
+    text: str
+
+    evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Usage:
+
+    """
+    可确认的供应商输入和输出 token 数。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    input_tokens: int
+
+    output_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class DistillResponse:
+
+    """
+    适配器返回的不可信候选及可选用量，核心负责校验。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    payload: Any
+
+    provider: str
+
+    model: str = ""
+
+    usage: Usage | None = None
+
+    finish_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+
+    """
+    一次蒸馏的证据、输入、输出、响应和时间边界。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    max_evidence: int = 12
+
+    max_candidates: int = 4
+
+    max_input_tokens: int = 1500
+
+    max_output_tokens: int = 192
+
+    timeout_seconds: int = 60
+
+    max_response_bytes: int = 262144
+
+
+@dataclass(frozen=True, slots=True)
+class CommandResult:
+
+    """
+    命令产生的数据和可选稳定错误码。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    data: dict[str, Any]
+
+    error: str | None = None
