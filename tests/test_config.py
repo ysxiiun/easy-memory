@@ -64,6 +64,48 @@ class ConfigTest(IsolatedTest):
         self.assertEqual(file_stamp(w.home / "config.toml"), old)
         self.assertEqual(w.call("show", item)[0]["body"], "保留现有记录")
 
+    def test_default_distill_and_budget_limits(self):
+        """
+        初始配置仅对日月调用次数设置预算上限，保留单次蒸馏额度与熔断默认值。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        cfg = load_config(w.home)
+        self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens), (6000, 1024))
+        self.assertEqual(cfg.budget, {
+            "daily_calls": 200, "monthly_calls": 3000,
+            "daily_input_tokens": 0, "daily_output_tokens": 0,
+            "monthly_input_tokens": 0, "monthly_output_tokens": 0,
+            "daily_cost_micro_cny": 0, "monthly_cost_micro_cny": 0,
+            "input_micro_cny_per_million_tokens": 0, "output_micro_cny_per_million_tokens": 0,
+            "failure_threshold": 3, "cooldown_seconds": 21600,
+        })
+
+    def test_budget_caps_accept_zero_and_reject_negative_values(self):
+        """
+        允许显式关闭日月调用和 token 限额，拒绝负限额及零值熔断或单次额度。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        caps = dict.fromkeys(("daily_calls", "monthly_calls", "daily_input_tokens", "daily_output_tokens",
+                              "monthly_input_tokens", "monthly_output_tokens"), 0)
+        cfg = w.configure(budget=caps)
+        self.assertEqual({key: cfg.budget[key] for key in caps}, caps)
+        invalid = [("budget", key, -1) for key in caps] + [
+            ("budget", "failure_threshold", 0), ("budget", "cooldown_seconds", 0),
+            ("distill", "max_input_tokens", 0), ("distill", "max_output_tokens", 0),
+        ]
+        for table, key, value in invalid:
+            with self.subTest(table=table, key=key):
+                with self.assertRaises(EmemError) as raised:
+                    w.configure(**{table: {key: value}})
+                self.assertEqual(raised.exception.code, "E_CONFIG")
+                self.assertEqual(raised.exception.details["field"], f"{table}.{key}")
+
     def test_invalid_toml_types_and_plaintext_are_rejected(self):
         """
         错误配置既不初始化、也不在 stderr 泄漏输入值。

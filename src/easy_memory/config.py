@@ -179,7 +179,7 @@ def validate_config(home: Path, raw: dict) -> Config:
         for key, value in values[table_name].items():
             if type(value) is not int:
                 continue
-            minimum = 0 if "micro_cny" in key else 1
+            minimum = 0 if table_name == "budget" and key not in {"failure_threshold", "cooldown_seconds"} else 1
             if not minimum <= value <= 1_000_000_000_000:
                 raise EmemError("E_CONFIG", field=f"{table_name}.{key}")
     if source["adapter"] != "t3_sqlite" or not source["path"] or not source["local_roots"]:

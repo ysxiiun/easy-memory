@@ -19,8 +19,8 @@ provider = "rule_only"
 external_projects = []
 max_evidence = 12
 max_candidates = 4
-max_input_tokens = 1500
-max_output_tokens = 192
+max_input_tokens = 6000
+max_output_tokens = 1024
 timeout_seconds = 60
 max_response_bytes = 262144
 
@@ -38,12 +38,12 @@ extra_body = {}
 output_limit_field = "max_tokens"
 
 [budget]
-daily_calls = 12
-monthly_calls = 300
-daily_input_tokens = 18000
-daily_output_tokens = 2304
-monthly_input_tokens = 450000
-monthly_output_tokens = 57600
+daily_calls = 200
+monthly_calls = 3000
+daily_input_tokens = 0
+daily_output_tokens = 0
+monthly_input_tokens = 0
+monthly_output_tokens = 0
 daily_cost_micro_cny = 0
 monthly_cost_micro_cny = 0
 input_micro_cny_per_million_tokens = 0

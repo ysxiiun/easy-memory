@@ -65,7 +65,7 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual(headers["Authorization"], "Bearer " + secret)
             self.assertEqual(headers["Content-Type"], "application/json")
             self.assertEqual((body["model"], body["stream"], body["max_completion_tokens"], body["temperature"]),
-                             ("fixture-model", False, 192, 0.2))
+                             ("fixture-model", False, 1024, 0.2))
             self.assertNotIn("tools", body)
             self.assertNotIn(secret, json.dumps(body))
             self.assertEqual(json.loads(body["messages"][1]["content"])["evidence"][0]["id"], "e1")

@@ -147,8 +147,6 @@ class BudgetManager:
         if circuit["open"]:
             return "circuit_open"
         for period in periods:
-            if period["overrun_calls"]:
-                return "E_BUDGET_OVERRUN"
             if any(left is not None and expected[k] > left for k, left in period["remaining"].items()):
                 return "budget_exhausted"
         return None
@@ -233,7 +231,7 @@ class BudgetManager:
 
     def settle(self, job_id: int, now: int, usage: Usage | None, error: str | None = None) -> None:
         """
-        结算可确认用量，真实超额不截断，缺失则按未知保留占用。
+        如实结算可确认用量，不将超出预占视为失败；用量缺失则按未知保留占用。
 
         @param job_id 已预占任务 ID。
         @param now 结束的 UTC 毫秒。
@@ -247,10 +245,9 @@ class BudgetManager:
         i, o = usage.input_tokens, usage.output_tokens
         c = self._cost(i, o)
         self.con.execute("""
-            UPDATE usage_ledger SET state='settled',ended_at=?,used_in=?,used_out=?,used_micro=?,
-            error_code=CASE WHEN ? IS NOT NULL THEN ? WHEN ?>reserved_in OR ?>reserved_out OR ?>reserved_micro
-                            THEN 'E_BUDGET_OVERRUN' END WHERE job_id=? AND state='reserved'
-            """, (now, i, o, c, error, error, i, o, c, job_id))
+            UPDATE usage_ledger SET state='settled',ended_at=?,used_in=?,used_out=?,used_micro=?,error_code=?
+            WHERE job_id=? AND state='reserved'
+            """, (now, i, o, c, error, job_id))
 
     def summarize(self, now: int) -> dict:
         """

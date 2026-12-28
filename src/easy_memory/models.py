@@ -240,9 +240,9 @@ class Limits:
 
     max_candidates: int = 4
 
-    max_input_tokens: int = 1500
+    max_input_tokens: int = 6000
 
-    max_output_tokens: int = 192
+    max_output_tokens: int = 1024
 
     timeout_seconds: int = 60
 

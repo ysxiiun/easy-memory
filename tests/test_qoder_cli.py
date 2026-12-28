@@ -68,7 +68,7 @@ class QoderCliTest(IsolatedTest):
             self.assertIn(flag, argv)
         expected = {"--tools": "", "--mcp-config": '{"mcpServers":{}}', "--setting-sources": "",
                     "--thinking": "disabled", "--max-model-request-retries": "0", "-o": "json",
-                    "--max-output-tokens": "192", "--model": "fixture-model", "--cwd": seen["cwd"]}
+                    "--max-output-tokens": "1024", "--model": "fixture-model", "--cwd": seen["cwd"]}
         self.assertEqual({k: argv[argv.index(k) + 1] for k in expected}, expected)
         self.assertEqual(seen["files"], [])
         self.assertTrue(Path(seen["cwd"]).is_relative_to(self.ws.home / "run"))

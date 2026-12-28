@@ -73,9 +73,9 @@ class BudgetTest(IsolatedTest):
             self.assertIsNone(ledger.reserve(second, midnight + 86_400_000, 1, 1))
         self.assertEqual(ledger.summarize(midnight + 86_400_000)["month"]["calls"], 1)
 
-    def test_three_stable_failures_cooldown_model_isolation_and_overrun(self):
+    def test_three_stable_failures_cooldown_and_model_isolation(self):
         """
-        三次失败六小时熔断，重连后的标准时间边界和真实透支均可核对。
+        三次失败后熔断六小时，重连仍遵守时间边界，成功后清零连续失败。
 
         @return 无。
         """
@@ -98,10 +98,40 @@ class BudgetTest(IsolatedTest):
         self.assertFalse(BudgetManager(con, other).circuit_state(ended)["open"])
         with transaction(con):
             self.assertIsNone(ledger.reserve(fourth, until, 30, 8))
-            ledger.settle(fourth, until + 1, Usage(31, 9))
-            self.assertEqual(ledger.reserve(job(con, 5), until + 1, 1, 1), "E_BUDGET_OVERRUN")
-        self.assertEqual(ledger.summarize(until + 1)["day"]["settled_input_tokens"], 31)
+            ledger.settle(fourth, until + 1, Usage(30, 8))
+        self.assertEqual(ledger.circuit_state(until + 1), {"open": False, "failures": 0, "until": None})
         self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(4,)])
+
+    def test_unlimited_budgets_account_for_overruns_without_blocking(self):
+        """
+        关闭日月上限仍按实结算；输入或输出高于预占不妨碍后续调用。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "qoder_cli"}, budget={
+            "daily_calls": 0, "monthly_calls": 0,
+            "daily_input_tokens": 0, "daily_output_tokens": 0,
+            "monthly_input_tokens": 0, "monthly_output_tokens": 0,
+            "input_micro_cny_per_million_tokens": 1_000_000,
+            "output_micro_cny_per_million_tokens": 2_000_000,
+        })
+        ledger = BudgetManager(con, cfg)
+        with transaction(con):
+            for i, usage in enumerate((Usage(1352, 100), Usage(800, 298), Usage(500, 100))):
+                started = AT + 2 * i
+                work = job(con, i)
+                self.assertIsNone(ledger.reserve(work, started, 818, 192))
+                ledger.settle(work, started + 1, usage)
+        self.assertEqual(self.ws.query("SELECT state,used_in,used_out,used_micro,error_code FROM usage_ledger ORDER BY id"),
+                         [("settled", 1352, 100, 1552, None), ("settled", 800, 298, 1396, None),
+                          ("settled", 500, 100, 700, None)])
+        summary = ledger.summarize(AT + 5)
+        for period in (summary["day"], summary["month"]):
+            self.assertEqual(period["remaining"], dict.fromkeys(("calls", "input_tokens", "output_tokens", "micro_cny")))
+            self.assertEqual((period["settled_calls"], period["overrun_calls"]), (3, 2))
+            self.assertEqual((period["settled_input_tokens"], period["settled_output_tokens"], period["settled_micro_cny"]),
+                             (2652, 498, 3648))
+        self.assertEqual(summary["circuit"], {"open": False, "failures": 0, "until": None})
 
     def test_currency_requires_both_rates_and_rounds_up(self):
         """
@@ -228,6 +258,32 @@ class BudgetTest(IsolatedTest):
         scan(con, cfg, start - 2)
         self.assertEqual(scan(con, cfg, start - 1)["queued"], count)
         return cfg, con
+
+    def test_actual_usage_exhausts_active_token_caps_and_falls_back(self):
+        """
+        预占通过后实际结算耗尽额度，单独启用日或月限额均降级为本地规则。
+
+        @return 无。
+        """
+        start = AT + 1_500_000
+        cfg, con = self.queue_clock_jobs(start, 3, daily_input_tokens=6000, monthly_output_tokens=1100)
+        response = ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(6010, 1110))
+        with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate",
+                   return_value=response) as calls:
+            first = distill(con, cfg, start, limit=1, clock=lambda: start)
+            self.assertEqual((first["provider_calls"], first["done"], first["reasons"]), (1, 1, {}))
+            caps = (("daily", "day", "input_tokens", 6000, 6010),
+                    ("monthly", "month", "output_tokens", 1100, 1110))
+            for prefix, period, metric, cap, used in caps:
+                with self.subTest(period=period):
+                    limited = self.ws.configure(distill=cfg.distill, budget={f"{prefix}_{metric}": cap})
+                    summary = BudgetManager(con, limited).summarize(start + 1)[period]
+                    self.assertEqual((summary[metric], summary["remaining"][metric]), (used, 0))
+                    result = distill(con, limited, start + 1, limit=1, clock=lambda: start + 1)
+                    self.assertEqual((result["provider_calls"], result["fallback"], result["reasons"]),
+                                     (0, 1, {"budget_exhausted": 1}))
+            self.assertEqual(calls.call_count, 1)
+        self.assertEqual(self.ws.query("SELECT origin FROM facts ORDER BY id"), [("rule_only",)] * 2)
 
     def test_cli_preview_checks_one_call_limit_and_static_provider_settings(self):
         """
