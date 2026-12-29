@@ -10,6 +10,25 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+GLOBAL_BRIEF_BYTES = 10_000
+PROJECT_BRIEF_BYTES = 3_072
+WORKSTREAM_SUMMARY_BYTES = 800
+BRIEF_RESPONSE_BYTES = 32_000
+GLOBAL_DISPLAY_BYTES = 30_000
+GLOBAL_PROFILE_BYTES = 2_400
+PROJECT_ENTRIES = 10
+
+
+def recency_key(latest: int, project_key: str) -> tuple[int, str]:
+    """
+    固定项目主线的最近活跃度次序，同毫秒时按匿名键排列。
+
+    @param latest 当前合格事实的最大发生时间。
+    @param project_key 项目的匿名键。
+    @return 由热到冷的升序排序键。
+    """
+    return -latest, project_key
+
 
 class Kind(StrEnum):
 
@@ -267,9 +286,9 @@ class CompactPacket:
         """
         按作用域区分规范 JSON 正文字节预算。
 
-        @return 全局 2304B 或项目 3072B。
+        @return 全局 10000B 或项目 3072B。
         """
-        return 2304 if self.scope == "global" else 3072
+        return GLOBAL_BRIEF_BYTES if self.scope == "global" else PROJECT_BRIEF_BYTES
 
     def payload(self) -> dict[str, Any]:
         """

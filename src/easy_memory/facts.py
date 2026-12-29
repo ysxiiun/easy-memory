@@ -15,13 +15,12 @@ from .config import Config, normalize_project_name, project_ignored
 from .database import bump_revision, invalidate_briefs
 from .errors import EmemError
 from .models import Kind, ProjectRef, Retirement
-from .preprocess import cjk_bigrams, content_digest, extract_entities, sanitize_text
-from .util import DAY_MS, canonical_json, clip_bytes, conservative_units, digest, normalize_text
-from .validation import MAX_FACT_BYTES
+from .preprocess import cjk_bigrams, classify_sensitivity, content_digest, extract_entities, sanitize_text
+from .util import canonical_json, conservative_units, digest, normalize_text
+from .validation import MAX_FACT_BYTES, _evidence_clauses, preference_supported, statement_key
 
 # SQL 片段只使用模块固定别名和参数，不拼接用户输入。
 VALID = "f.status='active' AND f.valid_from<=:now AND (f.valid_to IS NULL OR f.valid_to>:now) AND (f.expires_at IS NULL OR f.expires_at>:now)"
-LIFETIMES = {Kind.TASK: 14, Kind.INCIDENT: 90, Kind.NOTE: 7}
 NEGATION = re.compile(r"必须|不得|禁止|不要|\b(?:must|never|always)\b")
 
 
@@ -153,6 +152,62 @@ def expire_facts(con, now: int) -> int:
     return len(ids)
 
 
+def _consumed_user_keys(con, project: int, checksum: str, kind: Kind, text: str, events) -> tuple[set[str], bool]:
+    """
+    匹配受治理的同摘要版本及不同摘要的同类复合事实，阻止旧证据脱离原生命周期。
+    同摘要的活动事实不消费证据，保留正常合并路径。
+
+    @param con 当前写事务。
+    @param project 事实原作用域。
+    @param checksum 同类同正文的规范摘要。
+    @param kind 已验证的事实种类。
+    @param text 当前事实正文。
+    @param events 本轮有效证据行。
+    @return 已消费的稳定消息键，以及是否因匹配受治理版本或复合证据而需要独立确认。
+    """
+    rows = con.execute("""
+        SELECT DISTINCT e.event_key FROM facts f LEFT JOIN fact_evidence x ON x.fact_id=f.id
+        LEFT JOIN source_events e ON e.id=x.event_id AND e.role='user'
+        WHERE f.project_id=? AND f.digest=? AND (f.status='expired' OR (f.kind='preference' AND
+          (f.status='review' OR (f.status='revoked' AND (f.supersedes_id IS NOT NULL
+            OR EXISTS(SELECT 1 FROM facts next WHERE next.supersedes_id=f.id))))))
+        """, (project, checksum)).fetchall()
+    consumed = {row[0] for row in rows if row[0] is not None}
+    keys = {e["event_key"] for e in events if e["role"] == "user"} - consumed
+    if keys and (clauses := tuple(map(statement_key, _evidence_clauses(text)))):
+        compounds = con.execute("""
+            SELECT DISTINCT e.event_key,f.body FROM source_events e
+            JOIN fact_evidence x ON x.event_id=e.id JOIN facts f ON f.id=x.fact_id
+            WHERE e.role='user' AND e.event_key IN (SELECT value FROM json_each(?))
+              AND f.project_id=? AND f.kind=? AND f.digest!=?
+              AND f.status IN ('active','expired','superseded')
+            """, (canonical_json(sorted(keys)), project, kind, checksum))
+        width = len(clauses)
+        for key, body in compounds:
+            previous = tuple(map(statement_key, _evidence_clauses(body)))
+            if len(previous) > 1 and (
+                any(previous[i:i + width] == clauses for i in range(len(previous) - width + 1))
+                or (kind == Kind.PREFERENCE and preference_supported(text, body))
+            ):
+                consumed.add(key)
+    return consumed, bool(rows or consumed)
+
+
+def _preference_evidence(text: str, events, consumed: set[str], *, reconfirming: bool):
+    """
+    从当前有效证据中选取真人完整自述；重新确认要求未用过且清洁的消息。
+
+    @param text 已验证的偏好正文。
+    @param events 未撤销也未遗忘的证据行。
+    @param consumed 不得再次用作独立确认的稳定消息键。
+    @param reconfirming 是否要求整条消息无敏感内容。
+    @return 直接支持该偏好的证据行迭代器。
+    """
+    return (event for event in events if event["role"] == "user" and event["event_key"] not in consumed
+            and (not reconfirming or not classify_sensitivity(event["excerpt"]))
+            and preference_supported(text, event["excerpt"]))
+
+
 def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     """
     失去一条证据后仅让不再有直接支持的自动事实退出默认召回。
@@ -163,26 +218,40 @@ def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     @param forgotten 是否由遗忘操作引起，须同时移除证据关联。
     @return 无。
     """
-    affected = {r[0] for r in con.execute("""
-        SELECT DISTINCT f.project_id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
-        WHERE x.event_id=? AND f.status IN ('active','review')
-        """, (event_id,))}
-    ids = con.execute("""
-        SELECT f.id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
-        WHERE x.event_id=? AND f.origin<>'manual' AND f.status IN ('active','review')
-        AND NOT EXISTS(SELECT 1 FROM fact_evidence o JOIN source_events e ON e.id=o.event_id
-          WHERE o.fact_id=f.id AND e.role='user' AND e.current=1 AND e.excerpt IS NOT NULL)
+    affected = con.execute("""
+        SELECT f.id,f.project_id,f.kind,f.origin,f.status,f.digest,f.body
+        FROM facts f JOIN fact_evidence x ON x.fact_id=f.id WHERE x.event_id=? AND f.status IN ('active','review')
         """, (event_id,)).fetchall()
-    for (fact_id,) in ids:
+    for fact in affected:
+        preference = fact["kind"] == Kind.PREFERENCE
+        if fact["origin"] == "manual" or (preference and fact["status"] == "review"):
+            continue
+
+        remaining = con.execute("""
+            SELECT e.event_key,e.role,e.excerpt FROM fact_evidence x JOIN source_events e ON e.id=x.event_id
+            WHERE x.fact_id=? AND e.role='user' AND e.current=1 AND e.excerpt IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.project_id=? AND t.target='event' AND t.digest=e.event_key)
+            """, (fact["id"], fact["project_id"]))
+        if preference:
+            proofs = remaining.fetchall()
+            consumed, history = _consumed_user_keys(con, fact["project_id"], fact["digest"],
+                                                    Kind.PREFERENCE, fact["body"], proofs)
+            supported = next(_preference_evidence(fact["body"], proofs, consumed, reconfirming=history), None)
+        else:
+            supported = remaining.fetchone()
+        if supported is not None:
+            continue
+
         con.execute("""
             UPDATE facts SET status=?,valid_to=CASE WHEN ? THEN valid_to ELSE max(valid_from,?) END,
             retired_at=CASE WHEN ? THEN retired_at ELSE max(recorded_at,?) END WHERE id=?
-            """, ("review" if forgotten else "revoked", forgotten, now, forgotten, now, fact_id))
-        unindex_fact(con, fact_id)
+            """, ("review" if forgotten else "revoked", forgotten, now, forgotten, now, fact["id"]))
+        unindex_fact(con, fact["id"])
+
     if forgotten:
         con.execute("DELETE FROM fact_evidence WHERE event_id=?", (event_id,))
     if affected:
-        invalidate_briefs(con, affected)
+        invalidate_briefs(con, {fact["project_id"] for fact in affected})
         bump_revision(con)
 
 
@@ -269,7 +338,7 @@ def _manual_evidence(con, text: str, now: int) -> int:
 
 def _manual_body(body: str, config: Config, project, now: int, expiry: int | None, kind: Kind):
     """
-    在人工写入入口规范化正文、默认时效和摘要。
+    在人工写入入口规范化正文、校验显式时效并计算摘要。
 
     @param body 用户明确授权保存的文本。
     @param config 当前配置。
@@ -283,7 +352,6 @@ def _manual_body(body: str, config: Config, project, now: int, expiry: int | Non
     cleaned = sanitize_text(body, home=config.home, project=Path(project["root"]) if project["root"] else None)
     if cleaned.sensitive or not cleaned.text or conservative_units(cleaned.text) > MAX_FACT_BYTES:
         raise EmemError("E_USAGE")
-    expiry = expiry if expiry is not None else (now + LIFETIMES[kind] * DAY_MS if kind in LIFETIMES else None)
     if expiry is not None and expiry <= now:
         raise EmemError("E_CONFLICT")
     return cleaned.text, expiry, _fact_digest(kind, cleaned.text)
@@ -354,8 +422,11 @@ def correct_fact(con, config: Config, public_id: str, body: str, now: int, *,
     project = next((p for p in enabled_projects(con, config) if p["id"] == old["project_id"]), None)
     if project is None:
         raise EmemError("E_NOT_FOUND")
-    if old["status"] not in {"active", "review"} or old["retired_at"] is not None or now < max(old["valid_from"], old["recorded_at"]):
+    if (old["status"] not in {"active", "review"} or old["retired_at"] is not None
+            or now < max(old["valid_from"], old["recorded_at"])
+            or con.execute("SELECT 1 FROM facts WHERE supersedes_id=?", (old["id"],)).fetchone()):
         raise EmemError("E_CONFLICT")
+
     kind = kind or Kind(old["kind"])
     text, expiry, checksum = _manual_body(body, config, project, now, expiry, kind)
     pid = old["project_id"]
@@ -430,7 +501,7 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
     @param candidates 核心校验通过的事实候选。
     @param origin 实际采用的蒸馏器。
     @param now UTC 毫秒。
-    @return 新产生的事实数量，含仅供复核或已过期版本。
+    @return 新产生的活动事实和仅供复核的事实数。
     """
     expire_facts(con, now)
     created = 0
@@ -440,10 +511,11 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
             continue
         prior = con.execute("""
             SELECT id,status FROM facts WHERE project_id=? AND digest=? AND status IN ('active','review','superseded')
-            ORDER BY CASE status WHEN 'superseded' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,id LIMIT 1
+            ORDER BY CASE status WHEN 'superseded' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,id DESC LIMIT 1
             """, (project, checksum)).fetchone()
         if prior and prior["status"] == "superseded":
             continue
+
         evidence = []
         for item in fact.evidence:
             row = con.execute("SELECT * FROM source_events WHERE id=? AND current=1 AND excerpt IS NOT NULL",
@@ -452,26 +524,42 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
                 evidence.append(row)
         if len(evidence) != len(fact.evidence):
             continue
-        if prior:
-            if prior["status"] == "active":
-                added = con.executemany("INSERT OR IGNORE INTO fact_evidence VALUES(?,?)",
-                                        ((prior["id"], e["id"]) for e in evidence)).rowcount
-                if added:
-                    invalidate_briefs(con, {project})
-                    bump_revision(con)
+
+        consumed, history = _consumed_user_keys(con, project, checksum, fact.kind, fact.text, evidence)
+        if fact.kind == Kind.PREFERENCE:
+            evidence = list(_preference_evidence(fact.text, evidence, consumed, reconfirming=history))
+        elif history:
+            evidence = [e for e in evidence if e["event_key"] not in consumed]
+        user_times = [e["occurred_at"] for e in evidence if e["role"] == "user"]
+        if not evidence or history and not user_times:
             continue
-        occurred = max(e["occurred_at"] for e in evidence if e["role"] == "user") if any(
-            e["role"] == "user" for e in evidence) else max(e["occurred_at"] for e in evidence)
-        expiry = occurred + LIFETIMES[fact.kind] * DAY_MS if fact.kind in LIFETIMES else None
-        status = "active" if any(e["role"] == "user" for e in evidence) else "review"
-        if expiry is not None and expiry <= now:
-            status = "expired"
+
+        if prior and prior["status"] == "active":
+            added = con.executemany("INSERT OR IGNORE INTO fact_evidence VALUES(?,?)",
+                                    ((prior["id"], e["id"]) for e in evidence)).rowcount
+            if added:
+                invalidate_briefs(con, {project})
+                bump_revision(con)
+            continue
+
+        predecessor = None
+        if prior:
+            if fact.kind != Kind.PREFERENCE:
+                continue
+            # 同一版本链保证从待审或新版本发起遗忘都能清理确认后的事实。
+            predecessor = con.execute("""
+                SELECT f.id FROM facts f WHERE f.project_id=? AND f.digest=? AND f.status IN ('review','revoked')
+                AND NOT EXISTS(SELECT 1 FROM facts next WHERE next.supersedes_id=f.id) ORDER BY f.id DESC LIMIT 1
+                """, (project, checksum)).fetchone()
+
+        occurred = max(user_times) if user_times else max(e["occurred_at"] for e in evidence)
+        status = "active" if user_times else "review"
         if status == "active" and fact.kind == Kind.RULE:
-            body = normalize_text(fact.text)
+            body = statement_key(fact.text)
             paired = NEGATION.search(body)
             if paired:
                 for (previous,) in con.execute("SELECT body FROM facts WHERE project_id=? AND kind='rule' AND status='active'", (project,)):
-                    old_body = normalize_text(previous)
+                    old_body = statement_key(previous)
                     old_marker = NEGATION.search(old_body)
                     positive = {"必须", "must", "always"}
                     if (old_marker and (paired[0] in positive) != (old_marker[0] in positive)
@@ -479,6 +567,7 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
                         status = "review"
                         break
         _insert(con, project, fact.kind, fact.text, checksum, (e["id"] for e in evidence), now,
-                occurred=occurred, status=status, origin=origin, expiry=expiry, job=job)
+                occurred=occurred, status=status, origin=origin, expiry=None, job=job,
+                supersedes=predecessor[0] if predecessor is not None else None)
         created += 1
     return created

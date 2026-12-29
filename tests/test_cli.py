@@ -30,6 +30,147 @@ class CliTest(IsolatedTest):
     @author Easy Coding With Qoder
     """
 
+    def test_v031_ac01_release_preserves_schema_and_defaults(self):
+        """
+        核对 CLI 版本、初始化迁移数、默认 provider 和既有 L0 体积。
+
+        @return 无。
+        """
+        w = self.ws
+        self.assertEqual(w.call("--version", as_json=False)[1], b"emem 0.3.1\n")
+        cfg, _ = self.memory()
+        self.assertEqual(cfg.distill["provider"], "rule_only")
+        self.assertEqual(w.call("status")[0]["schema_version"], 2)
+        self.assertEqual(w.query("SELECT version FROM schema_migrations ORDER BY version"), [(1,), (2,)])
+        self.assertEqual(len((w.home / "rules/L0.md").read_bytes()), 576)
+
+    def test_v031_ac21_real_sync_loops_advance_without_completing_early(self):
+        """
+        使用真实同步、来源、蒸馏和整理，在事务边界跳时模拟十五分钟积压。
+
+        @return 无。
+        """
+        from easy_memory.cli import build_parser, dispatch
+        from easy_memory.compact import _process
+        from easy_memory.diagnostics import read_heartbeat
+        from easy_memory.distill import execute_job
+        from easy_memory.scan import scan
+
+        w = self.ws
+        cfg, con = self.memory()
+        source = self.source()
+        for i in range(9):
+            source.thread(f"sync-fixture-{i}", text=f"必须复核 syncFixture{i}。")
+        started = AT + 1_400_000
+        scan(con, cfg, started - 2)
+        scan(con, cfg, started - 1)
+        completed = started - 590_000
+        record_heartbeat(cfg, sync_at=completed)
+        tick = [started]
+        checks = []
+        parser = build_parser()
+
+        def check(write_con):
+            """
+            用当前时间查询所有轻量入口并验证没有提前写整轮完成。
+
+            @param write_con 同步正在使用的写连接。
+            @return 无。
+            """
+            self.assertFalse(write_con.in_transaction)
+            marker = read_heartbeat(cfg)
+            self.assertEqual(marker["last_sync_at"], completed)
+            for argv in (["brief"], ["projects"], ["search", "复核"], ["recent"]):
+                self.assertNotIn("health_warning", dispatch(parser.parse_args(argv), w.home, tick[0]))
+            health = dispatch(parser.parse_args(["status"]), w.home, tick[0])["sync"]
+            self.assertEqual(health["state"], "healthy")
+            self.assertIn("last_progress_at", health)
+            checks.append(marker["sync_progress_at"])
+
+        def execute(write_con, config, current, adapter, provider, budget, clock, stats, reasons):
+            """
+            在真实蒸馏任务前观察上次回调，完成后模拟任务耗时。
+
+            @param write_con 实际命令连接。
+            @param config 当前配置。
+            @param current 待蒸馏任务。
+            @param adapter 隔离来源适配器。
+            @param provider 本地供应商。
+            @param budget 独立账本。
+            @param clock 原生产时钟，测试用假时钟替换。
+            @param stats 任务统计。
+            @param reasons 任务原因计数。
+            @return 当前授权是否保持。
+            """
+            check(write_con)
+            result = execute_job(write_con, config, current, adapter, provider, budget, lambda: tick[0], stats, reasons)
+            tick[0] += 90_000
+            return result
+
+        def process(write_con, config, item, projects, trigger, provider, budget, adapter, clock, external_allowed, detail):
+            """
+            在真实整理处理完作用域后推进时钟，下一作用域观察真实回调。
+
+            @param write_con 实际命令连接。
+            @param config 当前配置。
+            @param item 整理作用域。
+            @param projects 全局当前项目。
+            @param trigger 触发原因。
+            @param provider 本次供应商。
+            @param budget 独立账本。
+            @param adapter 来源适配器。
+            @param clock 原生产时钟，测试用假时钟替换。
+            @param external_allowed 当前是否允许外发。
+            @param detail 当前作用域明细。
+            @return 无。
+            """
+            check(write_con)
+            _process(write_con, config, item, projects, trigger, provider, budget, adapter,
+                     lambda: tick[0], external_allowed, detail)
+            tick[0] += 45_000
+
+        with patch("easy_memory.cli.now_ms", side_effect=lambda: tick[0]), \
+                patch("easy_memory.distill.execute_job", side_effect=execute), \
+                patch("easy_memory.compact._process", side_effect=process):
+            result = dispatch(parser.parse_args(["sync"]), w.home, started)
+        self.assertEqual((result["distill"]["done"], result["compact"]["refreshed"]), (9, 2))
+        self.assertEqual(tick[0] - started, 900_000)
+        self.assertEqual(checks, [started + 90_000 * i for i in range(10)] + [started + 855_000])
+        self.assertEqual(read_heartbeat(cfg), {"last_scan_at": started, "last_sync_at": tick[0]})
+
+    def test_v031_ac22_stalled_progress_strict_boundary_and_no_independent_renewal(self):
+        """
+        持锁不续命，独立命令及预演不改同步时间，错误和熔断仍可见。
+
+        @return 无。
+        """
+        from easy_memory.cli import build_parser, dispatch
+        from easy_memory.diagnostics import _sync_health, read_heartbeat
+        from easy_memory.locking import writer_lock
+
+        w = self.ws
+        cfg, con = self.memory()
+        self.source()
+        progress = AT + 600_000
+        record_heartbeat(cfg, sync_at=AT, sync_error="E_SOURCE_DEFERRED")
+        record_heartbeat(cfg, progress_at=progress)
+        parser = build_parser()
+        for argv in (["scan"], ["distill"], ["compact"], ["scan", "--dry-run"],
+                     ["distill", "--dry-run"], ["compact", "--dry-run", "--force"]):
+            dispatch(parser.parse_args(argv), w.home, progress + 1)
+            marker = read_heartbeat(cfg)
+            self.assertEqual((marker["last_sync_at"], marker["sync_progress_at"], marker["sync_error"]),
+                             (AT, progress, "E_SOURCE_DEFERRED"))
+        with writer_lock(w.home):
+            self.assertEqual(dispatch(parser.parse_args(["brief"]), w.home, progress + 600_000)["health_warning"]["code"], "degraded")
+            self.assertEqual(dispatch(parser.parse_args(["brief"]), w.home, progress + 600_001)["health_warning"]["code"], "stale")
+        self.assertEqual(_sync_health({"sync_progress_at": progress}, cfg, progress, {"open": False})["state"], "never_synced")
+        self.assertEqual(_sync_health({"sync_progress_at": progress}, cfg, progress + 600_001, {"open": False})["state"], "stale")
+        for bad in (True, -1, progress + 1, str(progress), AT - 1):
+            health = _sync_health({"last_sync_at": AT, "sync_progress_at": bad}, cfg, progress, {"open": True})
+            self.assertEqual((health["state"], health["age_seconds"]), ("degraded", 600))
+            self.assertNotIn("last_progress_at", health)
+
     def test_help_validation_and_uninitialized_commands_never_create_home(self):
         """
         枚举 19 个实际命令帮助并检查未初始化、错误参数和 stderr。
@@ -43,7 +184,7 @@ class CliTest(IsolatedTest):
         self.assertIn("{" + ",".join(commands) + "}", help_out)
         for command in commands:
             self.assertIn("usage: emem", w.call(command, "--help", as_json=False)[1].decode())
-        self.assertIn(b"emem 0.3.0", w.call("--version", as_json=False)[1])
+        self.assertIn(b"emem 0.3.1", w.call("--version", as_json=False)[1])
         for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "render", "install-launchd"):
             self.assertEqual(w.call(command, expected=3)[0]["error"]["code"], "E_NOT_INITIALIZED")
         sentinel = secrets.token_hex(14)

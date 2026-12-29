@@ -5,29 +5,33 @@ Stage 2 的整理节奏、匿名输入、预占及原子提交。
 @author Easy Coding With Qoder
 """
 
+import json
 import re
 import sqlite3
-from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from posixpath import normpath
 from urllib.parse import urlparse
 
-from .briefs import BriefInput, active_projects, clip_section, collect_inputs, fit_global, local_brief, project_projection
+from .briefs import (
+    BriefInput, active_projects, clip_section, collect_inputs, fit_global, local_brief, profile_rows, profile_text,
+    project_projection,
+)
 from .budget import BudgetManager, recover_interrupted_calls
-from .config import Config, _case_insensitive, _same_directory, load_config
+from .config import Config, _case_insensitive, _same_directory, load_config, normalize_project_name
 from .database import bump_revision, invalidate_briefs, transaction
 from .diagnostics import compact_sync_error
 from .distill import _provider_config_reason
 from .distillers import make_distiller
 from .distillers.base import ProviderError
 from .errors import EmemError
-from .facts import apply_retirements, expire_facts
-from .models import CompactFact, CompactPacket, CompactProject, CompactResult, Kind, ProjectRef, Usage
+from .facts import apply_retirements, enabled_projects, expire_facts
+from .models import CompactFact, CompactPacket, CompactProject, CompactResult, Kind, ProjectRef, Usage, recency_key
 from .preprocess import (
-    ABS_REFERENCE, CJK_PUNCTUATION, _balanced_reference_end, _iter_url_spans, classify_sensitivity, extract_compact_paths,
+    ABS_REFERENCE, CJK_PUNCTUATION, PERSONAL, _balanced_reference_end, _iter_url_spans, classify_sensitivity, extract_compact_paths,
     sanitize_text, without_compact_urls,
 )
 from .scan import prepare_snapshot
@@ -35,7 +39,7 @@ from .schema import schema_version
 from .sources import SOURCES
 from .sources.t3_sqlite import is_local_project
 from .util import canonical_json, conservative_units, digest, now_ms
-from .validation import EMPTY_SECTION, PROJECT_SECTIONS, local_path, validate_compact_result
+from .validation import EMPTY_SECTION, PROJECT_SECTIONS, local_path, statement_key, summary_sentences, validate_compact_result
 
 RESPONSE_BYTES = 16000
 FORMAL = {"count", "interval", "force", "project_refresh"}
@@ -81,57 +85,90 @@ class RequestPlan:
                        sorted((p.key, digest([p.sections, p.latest_at])) for p in self.packet.projects)])
 
 
-def _root_patterns(root: str) -> set[str]:
+def _root_patterns(root: str, home: Path) -> set[str]:
     """
-    保护登记根、解析后的根及经同一目录身份验证的系统别名；探测不写入文件系统。
+    保护登记根、解析后的根、同目录系统别名和清洗后仍可定位的 Home 别名。
 
     @param root 已登记的项目根，历史目录可能已不存在。
-    @return 独立的正则分支；仅在确认卷的大小写语义后忽略大小写。
+    @param home 清洗时使用的受管 Home。
+    @return 独立正则分支；仅确认卷的大小写语义后忽略大小写。
     """
     directory = Path(root)
     spellings = {root, directory.as_posix(), normpath(root)}
     try:
         resolved = directory.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
-        return set(map(re.escape, spellings))
+        resolved = None
 
-    spellings.add(resolved.as_posix())
-    if len(resolved.parts) > 2 and resolved.parts[1].casefold() == "private":
-        alias = Path(resolved.anchor, *resolved.parts[2:])
-        if _same_directory(resolved, alias):
-            spellings.add(alias.as_posix())
+    if resolved is not None:
+        spellings.add(resolved.as_posix())
+        if len(resolved.parts) > 2 and resolved.parts[1].casefold() == "private":
+            alias = Path(resolved.anchor, *resolved.parts[2:])
+            if _same_directory(resolved, alias):
+                spellings.add(alias.as_posix())
 
+    for spelling in tuple(spellings):
+        spellings.add(PERSONAL.sub("~", spelling))
+        for prefix in (str(home), str(Path.home())):
+            if spelling.startswith(prefix + "/"):
+                spellings.add("~" + spelling[len(prefix):])
+    spellings.discard("~")
     patterns = set(map(re.escape, spellings))
-    return {f"(?i:{pattern})" for pattern in patterns} if _case_insensitive(resolved, resolved) else patterns
+    return {f"(?i:{pattern})" for pattern in patterns} if resolved and _case_insensitive(resolved, resolved) else patterns
 
 
-def _identity_pattern(con, proofs: Iterable[sqlite3.Row]) -> re.Pattern[str]:
+def _identity_pattern(con, proofs: Iterable[sqlite3.Row], config: Config) -> re.Pattern[str]:
     """
-    匹配项目、直接证据和事实标识；展示名截断按前缀拦截，登记根不受词边界限制。
+    对实时不可见项目保护展示名，对所有登记项目及证据维持身份和根路径防线。
 
     @param con 当前记忆库连接；登记根包括不可见和已排除的项目。
-    @param proofs 本包事实关联的证据行，不含其他历史正文。
-    @return 匿名检查器；仅确认同卷不区分大小写的目录分支放宽大小写。
+    @param proofs 本包事实关联的全部证据行。
+    @param config 本轮已验证的根目录与实时排除规则。
+    @return 匿名检查器；可见展示名只在明确命名语境中拦截。
     """
-    values, prefixes, roots = set(), set(), set()
-    for name, external_id, root in con.execute("SELECT name,external_id,root FROM projects WHERE id<>1"):
+    visible_ids = {p["id"] for p in enabled_projects(con, config)}
+    shown, protected, values, roots = set(), set(), set(), set()
+    for pid, name, external_id, root in con.execute("SELECT id,name,external_id,root FROM projects WHERE id<>1"):
         if name:
-            # 256B 截断可能留下不完整的四字节字符，最短保留 253B。
-            (prefixes if name.isascii() and len(name) >= 253 else values).add(name)
+            visible = pid in visible_ids and bool(root) and is_local_project(root, config.source["local_roots"]) == Path(root)
+            (shown if visible else protected).add(name)
         if external_id:
             values.add(external_id)
         if root:
             roots.add(root)
+
+    for pattern in config.source["ignore_projects"]:
+        mode, sep, value = pattern.partition(":")
+        if sep and mode == "id" and value:
+            values.add(value)
+        if not sep or mode == "name" and value:
+            label = value if sep else pattern
+            protected.update((label, normalize_project_name(label)))
+    protected.discard("")
     values.update(row[key] for row in proofs for key in ("thread_id", "run_id", "message_id") if row[key])
 
+    # 四字节字符被截断时，登记展示名的 ASCII 前缀至少保留 253B。
+    prefixes = {name for name in protected if name.isascii() and len(name) >= 253}
+    values.update(protected - prefixes)
     groups = [FACT_ID.pattern]
-    ascii_ids = sorted(re.escape(value) for value in values - prefixes if value.isascii())
+    ascii_ids = sorted(re.escape(value) for value in values if value.isascii())
     if ascii_ids:
         groups.append(ASCII_ID_START + "(?:" + "|".join(ascii_ids) + ")" + ASCII_ID_END)
     if prefixes:
         groups.append(ASCII_ID_START + "(?:" + "|".join(map(re.escape, sorted(prefixes))) + ")")
     groups.extend(map(re.escape, sorted(value for value in values if not value.isascii())))
-    groups.extend(sorted(set().union(*map(_root_patterns, roots))))
+    groups.extend(sorted({pattern for root in roots for pattern in _root_patterns(root, config.home)}))
+
+    if shown := shown - protected:
+        named = "(?:" + "|".join(re.escape(name) + (ASCII_ID_END if name[-1].isascii() else "") for name in sorted(shown)) + ")"
+        labels = "(?:" + "|".join((ASCII_ID_START if name[0].isascii() else "") + re.escape(name) for name in sorted(shown)) + ")"
+        opening = r"\s*[\"'“‘「『【《`]?\s*"
+        closing = r"\s*[\"'”’」』】》`]?\s*"
+        verb = r"(?:叫(?:做)?|是|为)"
+        naming = rf"(?:项目\s*(?:的\s*)?名(?:称|字)?\s*{verb}?|项目\s*{verb})\s*[:：]?"
+        groups.extend((naming + opening + named,
+                       rf"名(?:称|字)?\s*{verb}" + opening + named + closing + r"的\s*项目",
+                       labels + closing + "项目"))
     return re.compile("|".join(groups))
 
 
@@ -267,6 +304,27 @@ def _eligible(item: BriefInput, config: Config, identities: re.Pattern[str], una
     return qualified
 
 
+def _pack_facts(pack: CompactPacket, rows, provider, limits) -> tuple[CompactPacket, int]:
+    """
+    用实际供应商编码为完整事实分配临时编号，不发送部分事实。
+
+    @param pack 已确定作用域及项目栏目输入的包。
+    @param rows 按优先顺序选出的合格事实。
+    @param provider 用同一序列化路径计算请求大小的适配器。
+    @param limits 当前调用的完整输入和输出上限。
+    @return 已排入事实的包及实际完整请求字节数。
+    """
+    size = provider.request_units(pack, limits)
+    for f in rows:
+        fact = CompactFact(f["id"], f"a{len(pack.facts) + 1}", f["project_id"], Kind(f["kind"]), f["origin"], f["body"],
+                           f["digest"], f["occurred_at"], f["recorded_at"])
+        extra = replace(pack, facts=(*pack.facts, fact))
+        measured = provider.request_units(extra, limits)
+        if measured <= limits.max_input_tokens:
+            pack, size = extra, measured
+    return pack, size
+
+
 def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, config: Config,
                   unavailable: set[int]) -> RequestPlan:
     """
@@ -280,22 +338,34 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
     @param unavailable 已知不能安全复核的会话。
     @return 实际可发送请求或稳定的本地降级原因。
     """
-    scopes = [item, *projects]
-    identities = _identity_pattern(con, (proof for p in scopes for group in p.evidence.values() for proof in group))
-    qualified = [(p, _eligible(p, config, identities, unavailable)) for p in scopes]
-    checked_texts = {f["body"] for _, facts in qualified for f in facts}
-    for p, facts in qualified[1:]:
-        if p.body is not None and facts and len(facts) == len(p.facts) and p.stored["mode"] != "provisional":
+    scopes = {p.pid: p for p in (item, *projects)}
+    proofs = (proof for p in scopes.values() for group in p.evidence.values() for proof in group)
+    identities = _identity_pattern(con, proofs, config)
+    qualified = {pid: _eligible(p, config, identities, unavailable) for pid, p in scopes.items()}
+    checked_texts = {f["body"] for facts in qualified.values() for f in facts}
+    for p in projects:
+        if p.body is not None and qualified[p.pid] and len(qualified[p.pid]) == len(p.facts) and p.stored["mode"] != "provisional":
             checked_texts.update(p.body.values())
     if projects:
         checked_texts.add(EMPTY_SECTION)
     blocked_texts = _source_identity_hits(con, checked_texts)
-    rows = [f for f in qualified[0][1] if f["body"] not in blocked_texts]
-    children = [(p, allowed) for p, facts in qualified[1:]
-                if (allowed := [f for f in facts if f["body"] not in blocked_texts])]
+    qualified = {pid: [f for f in facts if f["body"] not in blocked_texts] for pid, facts in qualified.items()}
+    children = [(p, qualified[p.pid]) for p in projects if qualified[p.pid]]
+    rows = qualified[item.pid]
     pack = CompactPacket(item.key)
     if not rows and not children:
         return RequestPlan(pack, limited=True, reason="snapshot_changed" if unavailable else "sensitive_evidence")
+
+    if item.pid == 1:
+        rows = profile_rows(item, projects, qualified=qualified)
+    else:
+        new_kinds = {r["kind"] for r in rows if r["id"] in item.new}
+        rows.sort(key=lambda r: (0 if r["id"] in item.new else 1 if r["origin"] == "manual" and r["kind"] == "decision"
+                                 else 2 if r["kind"] in new_kinds else 3, -r["occurred_at"], -r["id"]))
+    limits = config.limits
+    pack, size = _pack_facts(pack, rows, provider, limits)
+    if rows and not pack.facts:
+        return RequestPlan(pack, limited=True, reason="input_limit")
 
     # 正式正文的路径只由当前合格事实支撑，不能自行给旧引用背书。
     materials = {}
@@ -309,9 +379,9 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
             full = None
         materials[p.pid] = (root, paths, full, max(f["occurred_at"] for f in allowed))
 
-    limits = config.limits
     projection_limited = False
     if children:
+        children.sort(key=lambda pair: recency_key(materials[pair[0].pid][3], pair[0].key))
         blank = "" if EMPTY_SECTION in blocked_texts or identities.search(EMPTY_SECTION) else EMPTY_SECTION
         for cap in (None, 720, 360, 180, 90, 48):
             inputs, projection_limited = [], False
@@ -344,36 +414,34 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
                     inputs[i] = replace(project, sections=sections)
                     projection_limited = True
             pack = replace(pack, projects=tuple(inputs))
-            if provider.request_units(pack, limits) <= limits.max_input_tokens:
+            size = provider.request_units(pack, limits)
+            if size <= limits.max_input_tokens:
                 break
         else:
-            return RequestPlan(pack, limited=True, reason="input_limit")
+            # 先缩栏目，最小投影仍超限才缩减画像；不丢掉任何合格项目。
+            pack, size = _pack_facts(replace(pack, facts=()), rows, provider, limits)
+            if size > limits.max_input_tokens or rows and not pack.facts:
+                return RequestPlan(pack, limited=True, reason="input_limit")
 
-    new_kinds = {r["kind"] for r in rows if r["id"] in item.new}
-    rows.sort(key=lambda r: (0 if r["id"] in item.new else 1 if r["origin"] == "manual" and r["kind"] == "decision"
-                             else 2 if r["kind"] in new_kinds else 3, -r["occurred_at"], -r["id"]))
-    size = provider.request_units(pack, limits)
-    for f in rows:
-        fact = CompactFact(f["id"], f"a{len(pack.facts) + 1}", f["project_id"], Kind(f["kind"]), f["origin"], f["body"],
-                           f["digest"], f["occurred_at"], f["recorded_at"])
-        extra = replace(pack, facts=(*pack.facts, fact))
-        measured = provider.request_units(extra, limits)
-        if measured <= limits.max_input_tokens:
-            pack, size = extra, measured
-    if not pack.facts and not pack.projects:
-        return RequestPlan(pack, limited=True, reason="input_limit")
+    ids_by_project = defaultdict(set)
+    for fact in pack.facts:
+        ids_by_project[fact.project_id].add(fact.id)
+    for p, allowed in children:
+        ids_by_project[p.pid].update(f["id"] for f in allowed)
 
     sessions = {}
-    for p, ids in [(item, [f.id for f in pack.facts]), *((p, [f["id"] for f in eligible]) for p, eligible in children)]:
+    for pid, ids in ids_by_project.items():
+        p = scopes[pid]
+        root = Path(p.project["root"]) if p.project["root"] else None
+        ref = ProjectRef(p.project["source"], p.project["external_id"], p.name, root)
         for fid in ids:
             for e in p.evidence[fid]:
                 if e["sid"] is not None:
-                    ref = ProjectRef(p.project["source"], p.project["external_id"], p.name, Path(p.project["root"]))
                     sessions[e["sid"]] = (e["sid"], ref, e["thread_id"], e["session_digest"])
 
-    limited = projection_limited or len(pack.facts) < len(item.facts)
+    limited = projection_limited or len(pack.facts) < len(rows) or len(qualified[item.pid]) < len(item.facts)
     if item.pid == 1:
-        limited = limited or len(children) < len(projects) or any(len(rows) < len(p.facts) for p, rows in children)
+        limited = limited or any(len(qualified[p.pid]) < len(p.facts) for p in projects)
     return RequestPlan(pack, size, limited, sessions=tuple(sessions[s] for s in sorted(sessions)))
 
 
@@ -548,6 +616,16 @@ def _request(con, config: Config, item: BriefInput, plan: RequestPlan, provider,
         usage = response.usage
         try:
             result = validate_compact_result(response.payload, plan.packet)
+            if item.pid == 1:
+                body = json.loads(result.brief_json)
+                supported = {}
+                for fact in plan.packet.facts:
+                    for sentence in summary_sentences(fact.text):
+                        supported.setdefault(statement_key(sentence), sentence)
+                returned = [statement_key(s) for s in summary_sentences(body["preferences"])]
+                if not supported or len(returned) != len(supported) or set(returned) != supported.keys():
+                    body["preferences"], clipped = profile_text(supported.values())
+                    result = replace(result, brief_json=canonical_json(body), limited=result.limited or clipped)
         except EmemError as exc:
             reason = exc.code
 
@@ -598,7 +676,7 @@ def fit_report(data: dict) -> dict:
 
 
 def compact(con, config: Config, now: int, *, selected: int | None = None, dry_run: bool = False, force: bool = False,
-            external_allowed: bool = True, adapter=None, clock=now_ms) -> dict:
+            external_allowed: bool = True, adapter=None, clock=now_ms, progress: Callable[[], None] | None = None) -> dict:
     """
     先逐项目整理再至多一次全局；预演固定只读快照并累计预算。
 
@@ -611,6 +689,7 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
     @param external_allowed scan 失败时禁止外发但仍可本地整理。
     @param adapter 实际复核使用的隔离适配器，默认按当前设置创建。
     @param clock 实际执行用的 UTC 毫秒时钟。
+    @param progress 可选的同步进度回调，在实际作用域处理完毕后于事务外执行。
     @return 有界的阶段明细及真实或预演计数。
     @throws EmemError 无法安全读取或写入独立记忆库。
     """
@@ -641,7 +720,12 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
         current = collect_inputs(con, config, now)
         if selected is not None and selected not in current:
             raise EmemError("E_NOT_FOUND")
-        pids = [p.pid for p in active_projects(current)] if selected is None else [] if selected == 1 else [selected]
+        if selected is None:
+            pids = [p.pid for p in active_projects(current)]
+            pids.extend(p.pid for p in current.values() if p.pid != 1 and not p.facts and p.stored is not None
+                        and (p.stored["brief_json"] is not None or p.pending_global))
+        else:
+            pids = [] if selected == 1 else [selected]
         if 1 in current:
             pids.append(1)
         changed_project = refreshed_project = False
@@ -698,6 +782,8 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
                 data["refreshed"] += int(action in {"local", "external", "fallback"})
                 data["provisional"] += int(action == "provisional")
                 data["fallback"] += int(action == "fallback")
+                if progress is not None and (action != "skip" or trigger in FORMAL):
+                    progress()
 
             if detail["reason"]:
                 reasons[detail["reason"]] += 1

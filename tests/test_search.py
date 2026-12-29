@@ -61,6 +61,39 @@ class SearchTest(IsolatedTest):
         excluded = self.ws.configure(source={"ignore_projects": ["id:fixture"]})
         self.assertEqual([r["public_id"] for r in search(con, excluded, "发布", AT + 10)["items"]], [other])
 
+    def test_v031_ac14_new_facts_outlive_legacy_ttl_and_explicit_expiry_still_wins(self):
+        """
+        模拟历史积压，核对自动与人工新事实持续可搜及显式到期清索引。
+
+        @return 无。
+        """
+        from easy_memory.facts import expire_facts, insert_candidates
+        from easy_memory.models import CandidateFact, Evidence
+
+        cfg, con = self.memory()
+        source = self.source()
+        source.thread(text="可检索合成证据。")
+        now = AT + 120 * DAY_MS
+        scan(con, cfg, now)
+        scan(con, cfg, now + 1)
+        jid, pid = con.execute("SELECT j.id,s.project_id FROM distill_jobs j JOIN sessions s ON j.session_id=s.id").fetchone()
+        project = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        event, excerpt = con.execute("SELECT id,excerpt FROM source_events WHERE role='user'").fetchone()
+        with transaction(con):
+            old = add_fact(con, cfg, project, Kind.NOTE, "长期索引 historical", AT, AT + 7 * DAY_MS)["public_id"]
+            for kind in (Kind.NOTE, Kind.INCIDENT, Kind.TASK):
+                add_fact(con, cfg, project, kind, f"长期索引 manual {kind}", AT)
+                candidate_fact = CandidateFact(kind, f"长期索引 collected {kind}", (Evidence("e1", "user", excerpt, event),))
+                self.assertEqual(insert_candidates(con, pid, jid, (candidate_fact,), "rule_only", now), 1)
+            self.assertEqual(expire_facts(con, now + DAY_MS), 0)
+        result = search(con, cfg, "长期索引", now + DAY_MS, limit=10)
+        self.assertEqual(len(result["items"]), 6)
+        self.assertNotIn(old, [item["public_id"] for item in result["items"]])
+        self.assertEqual(self.ws.query("SELECT status,count(*) FROM facts GROUP BY status ORDER BY status"),
+                         [("active", 6), ("expired", 1)])
+        for table in ("facts_fts", "facts_cjk_fts"):
+            self.assertEqual(self.ws.query(f"SELECT count(*) FROM {table} WHERE rowid IN (SELECT id FROM facts WHERE expires_at IS NOT NULL)"), [(0,)])
+
     def test_freshness_breaks_near_matches_without_overpowering_strong_literals(self):
         """
         用真实短词位置及 90 天跨度区分新旧权重，同时保留强命中的优先级。

@@ -330,7 +330,7 @@ def execute_job(con, config: Config, job, adapter, provider, budget: BudgetManag
 
 
 def distill(con, config: Config, now: int, *, limit: int = 20, dry_run: bool = False, adapter=None,
-            clock: Callable[[], int] = now_ms) -> dict:
+            clock: Callable[[], int] = now_ms, progress: Callable[[], None] | None = None) -> dict:
     """
     逐项处理已稳定的任务；预演检查静态资格并在同一快照累计预算，不复核来源。
 
@@ -341,6 +341,7 @@ def distill(con, config: Config, now: int, *, limit: int = 20, dry_run: bool = F
     @param dry_run 是否只预演路线与预算，不写账本或调用供应商。
     @param adapter 用于隔离复核的来源边界，缺省使用配置来源。
     @param clock 实际执行阶段的 UTC 毫秒时钟。
+    @param progress 可选的同步进度回调，在每个任务完成后于事务外执行。
     @return 选中、完成、降级、过期及供应商调用计数等。
     @throws EmemError 活动数据源暂不可用，details 给出已完成阶段。
     """
@@ -387,6 +388,8 @@ def distill(con, config: Config, now: int, *, limit: int = 20, dry_run: bool = F
             selected = provider if allow_external else local
             unchanged = execute_job(con, current, job, adapter, selected, budget, clock, stats, reasons)
             allow_external = allow_external and unchanged
+            if progress is not None:
+                progress()
     except EmemError as exc:
         raise EmemError(exc.code, **exc.details, distill={**stats, "reasons": dict(reasons)}) from None
     return {**stats, "reasons": dict(reasons), "dry_run": False}

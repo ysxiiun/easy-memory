@@ -117,6 +117,88 @@ class RuleOnlyTest(IsolatedTest):
         self.assertCountEqual(self.ws.query("SELECT kind,body FROM facts WHERE status='active'"), expected)
         self.assertEqual((result["facts_created"], result["provider_calls"]), (len(expected), 0))
 
+    def test_v031_b1_02_rule_only_scopes_temporary_preferences_to_their_clauses(self):
+        """
+        显式临时范围及其解释不落长期事实，相邻独立的长期自述仍可采集。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        source = self.source()
+        stable = ("我长期使用 macOS。", "我偏好使用今天有效的票据。",
+                  "我长期使用参数 `a;b`。", "我偏好写成“原样；不拆”。")
+        messages = (
+            "我偏好中文回复。仅今天有效，明天恢复默认。" + stable[0],
+            "我偏好短答案。仅当前会话，不要长期记住。",
+            "我偏好 Markdown，仅本会话有效。",
+            "我偏好西班牙语回复。仅限本对话。",
+            "我偏好英文回复，只在这个会话有效。",
+            "我偏好少用缩写，仅本轮会话有效。",
+            "我偏好用清单。仅本次对话，明天还没决定。",
+            "我偏好中文回复；仅今天有效。",
+            "我偏好简短回答，仅这轮有效。",
+            "我偏好短句，限今天有效。",
+            "我偏好用列表，今天有效。",
+            "我偏好 Markdown（仅当前会话有效）。",
+            "我偏好短文本。（仅本会话有效，之后照常。）",
+            *stable[1:],
+        )
+        for i, text in enumerate(messages):
+            source.thread(f"scope-{i}", text=text)
+        now = AT + 1_300_000
+        scan(con, cfg, now)
+        self.assertEqual(scan(con, cfg, now + 1)["queued"], len(messages))
+        result = distill(con, cfg, now + 2, clock=lambda: now + 2)
+        self.assertEqual((result["done"], result["facts_created"], result["provider_calls"]),
+                         (len(messages), len(stable), 0))
+        self.assertCountEqual(self.ws.query("SELECT kind,body,status FROM facts"),
+                              [("preference", text, "active") for text in stable])
+
+    def test_v031_b2_02_task_status_survives_semicolons_and_ages_correctly(self):
+        """
+        用真实采集、蒸馏和双层简报验证后置状态、独立任务及同消息的画像。
+
+        @return 无。
+        """
+        import json
+
+        from easy_memory.compact import compact
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        source = self.source()
+        old = ("待办 OPS-110 核验订单。", "待办 OPS-112 检查清单。")
+        closed = ("待办 OPS-110 核验订单；已完成。", "待办 OPS-112 检查清单;已关闭。")
+        pending = ("待办 OPS-111 核验订单已完成；仍需跟进。", "待办 OPS-113 准备单据",
+                   "待办 OPS-114 检查签名;仍需确认。", "待办 OPS-115 归档已完成；是否已完成？")
+        personal, rule = "我长期使用 Linux", "所有项目提交前必须复核。"
+        source.thread("previous", text="".join(old))
+        source.thread("states", at=AT + DAY_MS, text="".join(closed) + pending[0])
+        source.thread("independent", at=AT + DAY_MS, text=pending[1] + "；" + "".join(pending[2:]) + personal + ";" + rule)
+        at = AT + 2 * DAY_MS
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        result = distill(con, cfg, at + 2, clock=lambda: at + 2)
+        self.assertEqual((result["facts_created"], result["provider_calls"]), (10, 0))
+        self.assertCountEqual(self.ws.query("SELECT kind,body FROM facts WHERE status='active'"),
+                              [("task", text) for text in (*old, *closed, *pending)]
+                              + [("preference", personal), ("rule", rule)])
+
+        for day in (2, 60):
+            now = AT + day * DAY_MS + 3
+            compact(con, cfg, now, force=True, clock=lambda: now)
+            global_brief, project_brief = [json.loads(row[0]) for row in
+                                          self.ws.query("SELECT brief_json FROM briefs ORDER BY project_id")]
+            self.assertCountEqual(project_brief["open_items"].splitlines(), pending)
+            self.assertCountEqual(global_brief["preferences"].splitlines(), (personal, rule))
+            for text in closed:
+                self.assertEqual(text in project_brief["deliverables"], day == 2)
+            if day == 60:
+                summary = global_brief["workstreams"][0]["summary"]
+                self.assertNotIn("OPS-110", summary)
+                self.assertNotIn("OPS-112", summary)
+                self.assertTrue(any(code in summary for code in ("OPS-111", "OPS-113", "OPS-114", "OPS-115")))
+
     def test_default_distill_keeps_twelve_candidates_and_full_eight_hundred_byte_rule(self):
         """
         默认本地链路接纳超过旧上限的正文和候选数，但不保存超上限长句。

@@ -7,59 +7,69 @@
 
 import re
 
+from ..briefs import CLOSED_TASK, OPEN_TASK, TASK_CODE, UNCERTAIN_CLOSE
 from ..models import EvidencePacket, Kind, Limits
 from ..preprocess import REDACTED
 from ..util import conservative_units, normalize_text
-from ..validation import MAX_FACT_BYTES
+from ..validation import EVIDENCE_CLAUSE, MAX_FACT_BYTES, evidence_sentences, preference_statements
 from .base import ProviderResponse
 
 PATTERNS = (
-    (Kind.PREFERENCE, r"(?:我(?:更|一直)?偏好|我(?:更)?喜欢|我习惯|^偏好\s*[:：]?|^prefer\b|\bmy preference\b)"),
+    (Kind.TASK, r"(?:^【(?:已完成|已取消|已关闭|已解决|已结案|已闭环)】|^待办|^下一步|^待续|稍后需要|后续需要|^to[- ]?do\b|^next step\b)"),
     (Kind.DECISION, r"(?:决定|定为|定了|就选|就用|确定采用|确认采用|最终采用|^decision\b|\bwe (?:decided|will use)\b)"),
-    (Kind.TASK, r"(?:^待办|^下一步|^待续|稍后需要|后续需要|^to[- ]?do\b|^next step\b)"),
     (Kind.RULE, r"(?:必须|禁止|务必|一律|不得|不要|以后(?:都|要)|始终|\b(?:must|never|always|required)\b)"),
-)
-QUESTION = re.compile(
-    r"(?:为什么|为何|怎么会|请问|(?:想|希望)(?:知道|了解|问)\s*是否"
-    r"|能否|可否|能不能|可以吗|好吗|[吗呢么][。.!！]?$|是不是|要不要|不确定|^(?:how|should|can)\b)", re.I,
 )
 WHETHER_OBJECT = re.compile(
     r".*(?:检查|核对|核验|确认|验证|判断|检测|查看|记录|说明)"
     r"(?:(?:[^,，。;；、?？!！：.:]|[.:](?=\w)){0,12}|\s*[A-Za-z0-9_]+(?:[._/:-][A-Za-z0-9_]+)+)"
 )
-PENDING = r"(?:尚未|暂未|暂不|仍未|并未|还未|还没(?:有)?|没有|未|没|不)"
-# 短修饰语不跨分句或并列动作；没有作出类动词时不跨名词定语。
-UNDECIDED = re.compile(
-    rf"{PENDING}\s*(?:(?:最终|任何|[做作]出?)\s*){{0,3}}(?:决定|确认采用|确定(?!的)|定为|拍板)"
-    rf"|{PENDING}\s*(?:[做作]出?\s*[^\s,，。、.!！?？;；:：并且但而]{{1,8}}"
-    r"|[^\s,，。、.!！?？;；:：并且但而的]{1,8}的?)\s*决定"
-    rf"|决定[^,，;；:：]{{0,6}}{PENDING}\s*(?:[做作]出|确定(?!的)|拍板)"
-    rf"|(?:{PENDING}\s*定(?:下来)?|待定)(?=[\s。.!！?？,，;；]|$)"
-)
+
+
+def _task_status_suffix(sentence: str, task: str) -> bool:
+    """
+    仅承认状态或跟进开头的短句，不把其他工单的状态绑到当前任务。
+
+    @param sentence 紧邻任务且不能单独分类的分句。
+    @param task 当前任务完整正文。
+    @return 是否为该任务的状态补充。
+    """
+    if REDACTED in sentence or set(TASK_CODE.findall(sentence)).difference(TASK_CODE.findall(task)):
+        return False
+    uncertain = UNCERTAIN_CLOSE.match(sentence)
+    return bool(CLOSED_TASK.match(sentence) or OPEN_TASK.match(sentence)
+                or uncertain and (uncertain[0] == "尚需" or CLOSED_TASK.search(sentence)))
 
 
 def extract_explicit_statements(text: str):
     """
-    识别已定决定和显式要求，保留以短宾语或代码标识符为对象的检查句。
+    识别独立声明，仅把分号后紧邻的非独立状态保留在原任务正文内。
 
     @param text 已清洁的真人证据。
-    @return 按原文次序产生类型与完整短句。
+    @return 按原文次序产生类型与完整声明。
     """
-    for match in re.finditer(r"[^。！？!?\n]+[。！？!?]?", text):
+    preferences = set(preference_statements(text))
+    confirmed = set(evidence_sentences(text))
+    selected = []
+    for match in EVIDENCE_CLAUSE.finditer(text):
         sentence = match[0].strip()
-        if (not sentence or REDACTED in sentence or sentence.endswith(("?", "？"))
-                or QUESTION.search(sentence) or UNDECIDED.search(sentence)):
-            continue
-        if conservative_units(sentence) > MAX_FACT_BYTES:
-            continue
-
-        statement, whether, _ = sentence.partition("是否")
-        if whether and not WHETHER_OBJECT.fullmatch(statement.rstrip()):
-            continue
-        for kind, pattern in PATTERNS:
-            if re.search(pattern, statement, re.IGNORECASE):
-                yield kind, sentence
-                break
+        kind = None
+        if sentence in preferences:
+            kind = Kind.PREFERENCE
+        elif sentence in confirmed:
+            statement, whether, _ = sentence.partition("是否")
+            if not whether or WHETHER_OBJECT.fullmatch(statement.rstrip()):
+                kind = next((k for k, pattern in PATTERNS if re.search(pattern, statement, re.IGNORECASE)), None)
+        if kind is not None:
+            selected.append((kind, match.start(), match.end()))
+        elif selected and selected[-1][0] == Kind.TASK:
+            _, start, end = selected[-1]
+            if text[end:match.start()].strip() in {"；", ";"} and _task_status_suffix(sentence, text[start:end]):
+                if conservative_units(text[start:match.end()].strip()) <= MAX_FACT_BYTES:
+                    selected[-1] = (Kind.TASK, start, match.end())
+                else:
+                    selected.pop()
+    for kind, start, end in selected:
+        yield kind, text[start:end].strip()
 
 
 class RuleOnlyDistiller:

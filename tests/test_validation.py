@@ -21,6 +21,36 @@ class ValidationTest(IsolatedTest):
     @author Easy Coding With Qoder
     """
 
+    def test_v031_ac10_preference_needs_relevant_direct_stable_statement(self):
+        """
+        无关真人证据、转述、临时选择、疑问和假设均不能给长期事实背书。
+
+        @return 无。
+        """
+        samples = ("我长期使用 Linux。", "这次我偏好中文回复。", "假如我偏好中文回复。",
+                   "同事说：我偏好中文回复。", "我偏好中文回复吗？", "我可能偏好中文回复。",
+                   "我偏好中文回复。")
+        packet = EvidencePacket("p_fixture", tuple(Evidence(f"e{i}", "user", text) for i, text in enumerate(samples))
+                                + (Evidence("assistant", "assistant", "我偏好中文回复。"),))
+        valid = {"kind": "preference", "text": "偏好中文回复。", "evidence_ids": ["e6"]}
+        self.assertEqual(validate_candidates({"facts": [valid]}, packet)[0].text, "偏好中文回复。")
+        for i in range(6):
+            with self.subTest(i=i), self.assertRaises(EmemError) as refused:
+                validate_candidates({"facts": [valid, {**valid, "evidence_ids": [f"e{i}", "assistant"]}]}, packet)
+            self.assertEqual(refused.exception.code, "E_CANDIDATE_INVALID")
+        with self.assertRaises(EmemError):
+            validate_candidates({"facts": [{**valid, "expires_at": None}]}, packet)
+        for text in ("我不喜欢中文回复。", "我偏好中文回复。并且只用浏览器。", "我偏好中文回复，必须默认翻译。"):
+            with self.subTest(text=text), self.assertRaises(EmemError):
+                validate_candidates({"facts": [{**valid, "text": text}]}, packet)
+        for extent in ("我偏好中文回复，限文档交流。", "我偏好中文回复；仅今天有效。", "我偏好中文回复。仅当前会话。"):
+            cited = EvidencePacket("p_fixture", (Evidence("e6", "user", extent),))
+            with self.subTest(extent=extent), self.assertRaises(EmemError):
+                validate_candidates({"facts": [valid]}, cited)
+        negative = "我不喜欢中文回复。"
+        cited = EvidencePacket("p_fixture", (Evidence("e6", "user", negative),))
+        self.assertEqual(validate_candidates({"facts": [{**valid, "text": negative}]}, cited)[0].text, negative)
+
     def test_whitelist_and_atomic_rejection(self):
         """
         合法事实可以引用存在的路径；未知字段、伪造路径及坏证据整批拒绝。

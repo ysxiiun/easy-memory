@@ -29,6 +29,7 @@ from .sources import SOURCES
 from .util import DAY_MS, atomic_write, canonical_json, iso_time
 
 HEARTBEAT_FILE = "run/health.json"
+MAX_HEARTBEAT_AT = 253402214399999
 WARNINGS = {"never_synced": "未同步", "stale": "同步心跳超时", "degraded": "同步异常", "circuit_open": "外部蒸馏熔断"}
 
 
@@ -44,21 +45,26 @@ def read_heartbeat(config: Config) -> dict:
             payload = json.loads(stream.read(2048))
         if type(payload) is not dict:
             return {}
-        return {k: v for k, v in payload.items() if k in {"last_scan_at", "last_sync_at", "sync_error"}
-                and (type(v) is int and 0 <= v <= 253402214399999 or k == "sync_error" and type(v) is str and len(v) <= 40)}
+        marker = {k: payload[k] for k in ("last_scan_at", "last_sync_at", "sync_progress_at")
+                  if type(payload.get(k)) is int and 0 <= payload[k] <= MAX_HEARTBEAT_AT}
+        error = payload.get("sync_error")
+        if type(error) is str and len(error) <= 40:
+            marker["sync_error"] = error
+        return marker
     except (ValueError, OSError, EmemError):
         return {}
 
 
 def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int | None = None,
-                     sync_error: str | None = None) -> None:
+                     sync_error: str | None = None, progress_at: int | None = None) -> None:
     """
     由持写锁的后台命令原子更新进度，查询和预演绝不调用。
 
     @param config 当前运行目录。
     @param scan_at 最近一次成功 scan 的 UTC 毫秒。
     @param sync_at 最近一次完成 sync 的 UTC 毫秒，包括受控失败。
-    @param sync_error sync 降级原因，None 会清除上次错误。
+    @param sync_error 本轮完成结果的降级原因；仅在写入 sync_at 时更新。
+    @param progress_at 同步中途最近一次真实推进的 UTC 毫秒。
     @return 无。
     @throws EmemError 心跳文件无法保存。
     """
@@ -67,10 +73,14 @@ def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int
         marker["last_scan_at"] = scan_at
     if sync_at is not None:
         marker["last_sync_at"] = sync_at
+        marker.pop("sync_progress_at", None)
         if sync_error:
             marker["sync_error"] = sync_error
         else:
             marker.pop("sync_error", None)
+    elif progress_at is not None:
+        marker["sync_progress_at"] = progress_at
+
     try:
         atomic_write(managed_path(config.home, HEARTBEAT_FILE), (canonical_json(marker) + "\n").encode())
     except (OSError, EmemError):
@@ -111,13 +121,23 @@ def _sync_health(marker: dict, config: Config, now: int, circuit: dict) -> dict:
     @return 状态、时点及阈值。
     """
     previous = marker.get("last_sync_at")
+    if type(previous) is not int or not 0 <= previous <= min(now, MAX_HEARTBEAT_AT):
+        previous = None
+    progress = marker.get("sync_progress_at")
+    if type(progress) is not int or not (previous or 0) <= progress <= min(now, MAX_HEARTBEAT_AT):
+        progress = None
+
     tolerance = config.schedule["interval_seconds"] * 2
-    age = max(0, now - previous) if type(previous) is int else None
+    reference = progress if progress is not None else previous
+    age = now - reference if reference is not None else None
     error = marker.get("sync_error")
-    state = ("never_synced" if age is None else "stale" if age > tolerance * 1000
+    state = ("stale" if age is not None and age > tolerance * 1000 else "never_synced" if previous is None
              else "degraded" if error or circuit["open"] else "healthy")
-    return {"state": state, "last_sync_at": iso_time(previous, config.tz), "age_seconds": age // 1000 if age is not None else None,
-            "stale_after_seconds": tolerance, "error": error}
+    result = {"state": state, "last_sync_at": iso_time(previous, config.tz),
+              "age_seconds": age // 1000 if age is not None else None, "stale_after_seconds": tolerance, "error": error}
+    if progress is not None:
+        result["last_progress_at"] = iso_time(progress, config.tz)
+    return result
 
 
 def health_warning(con, config: Config, now: int) -> dict | None:

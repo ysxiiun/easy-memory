@@ -28,7 +28,7 @@ def main() -> int:
     if out["schema"] == 2:
         brief = dict.fromkeys(("position", "architecture", "deliverables", "open_items"), "可核实的合成正文")
         if out["scope"] == "global":
-            brief = {"preferences": "合成全局偏好", "workstreams": [
+            brief = {"preferences": "\n".join(f["text"] for f in out["facts"]) or "暂无可核实记录。", "workstreams": [
                 {"project": p["project"], "summary": "合成项目主线"} for p in out["projects"]]}
         value = {"retirements": [], "brief": brief}
     success = {"type": "result", "subtype": "success", "is_error": False,

@@ -12,7 +12,7 @@ description: 按需查看本机工作记忆的全局与项目简报、最近进�
 检查 `brief`、`projects`、`recent` 或 `search` 的 `health_warning`。没有该字段表示轻量诊断未发现异常，不等于已确认调度装载。未运行这些查询，或需核实调度、告警原因或状态时，用同一目录的 `emem --json status`。进一步排障用 `emem --json doctor`；费用、余量与熔断期限用 `emem --json budget`。这些命令不调用模型。
 
 - 如返回 `never_synced`，**主动告诉用户尚无同步记录**，并用 `status` 确认调度。若 `status.scheduler` 明确显示未装载且没有其他已知调度，**主动告诉用户后台尚未运行**。
-- 如返回 `stale`，**主动告诉用户心跳超时，近期记录可能缺失**；阈值为严格超过两个同步周期。
+- 如返回 `stale`，**主动告诉用户心跳超时，近期记录可能缺失**；距最近真实进度或整轮完成严格超过两个同步周期才判定超时。`sync.last_progress_at` 不等于最近整轮完成时间 `last_sync_at`。
 - 如返回 `circuit_open`、告警附带熔断标志，或 `status.circuit.open` 为真，**主动告诉用户外部蒸馏已熔断、本地规则仍可用**，必要时附恢复时间。`degraded` 或未知状态说明已知原因或核查受阻，不当作正常。
 
 异常与历史结论一起告知用户，不能只在工具输出中保留。不要为消除告警自行同步、启动服务、切换供应商或重发请求。
@@ -23,6 +23,8 @@ description: 按需查看本机工作记忆的全局与项目简报、最近进�
 2. `provisional` 是未达正式阈值的临时正文；`local` 是本地正式整理，`external` 是外部正式整理，`fallback` 是外部不可用后的本地正式整理。需要更多细节时用 `emem --json projects` 和 `emem --json recent [--project KEY] [-k 10]`；不要自行运行真实 `compact` 补齐空简报。
 3. 有明确术语时，`emem --json search QUERY --cwd . -k 3`：按项目、`--kind` 或 `--since` 收窄；可用 `--project KEY` 替代 `--cwd`。显式项目未匹配不自动扩大范围。
 4. 需要前因后果时，用 `emem --json timeline "$FACT_ID"` 读同项目同日邻域；需核验时用 `emem --json show "$FACT_ID"` 读完整正文、版本链和证据定位。只有需要更多信息且 `more_versions` 或 `more_evidence` 为真时才用 `--evidence-page N` 翻页。
+
+全局简报先展示个人长期画像与跨项目偏好，再按最近活动展示主线；`brief` 的 JSON 上限为 32,000 字节。一次性事务和已完成任务超过 21 天会离开简报，底表仍可检索；需要精确 commit、单号或历史事实时，用项目简报、`search` 或 `show`。
 
 向用户汇报时用 `project_name`，不把 `p_xxx`、`f_xxx` 当作正文；仅排查或治理时附 ID。`search` / `timeline`、`recent`、`show` 的 JSON（含换行）上界分别为 8,000、12,000、16,000 字节。摘要查询保留完整 ID、项目名、状态、估算 token 数和带时区的毫秒时间；遇 `truncated` 且信息不足时优先收窄条件，或按 ID 用 `show` 查原文。空列表不证明没有历史；以当前用户要求、最新源码和现行权威规则为准，不把失效条目当现行规则。
 

@@ -293,6 +293,20 @@ class T3Fixture:
         self.con.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,?,?,?,?,?)",
                          (key, thread, run_id, role, streaming, t3_time(at), t3_time(at), json.dumps(payload, ensure_ascii=False)))
 
+    def update_reply(self, key: str, *, at: int, text: str) -> None:
+        """
+        仅改动第一轮助手回复与线程更新时间，不改变任何真人消息。
+
+        @param key 已存在的合成线程 ID。
+        @param at 更新的 UTC 毫秒。
+        @param text 新的合成助手回复。
+        @return 无。
+        """
+        self.update(key, at=at)
+        payload = json.dumps({"text": text, "createdBy": "agent", "creationSource": "provider"}, ensure_ascii=False)
+        self.con.execute("UPDATE orchestration_v2_projection_messages SET payload_json=?,updated_at=? WHERE message_id=?",
+                         (payload, t3_time(at), key + ":reply"))
+
     def update(self, key: str, *, at: int, text: str | None = None, deleted: bool = False) -> None:
         """
         模拟迟到更新、编辑或删除，并让独立的源时间可控。

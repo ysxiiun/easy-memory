@@ -113,7 +113,7 @@ def main() -> int:
         assert compacted["refreshed"] == 2 and compacted["provider_calls"] == 0
         for selection in (("--global",), ("--cwd", str(w.project)), ("--project", key)):
             brief, raw = run("brief", *selection)
-            assert brief["state"] == "ready" and brief["mode"] == "local" and len(raw) <= 12000
+            assert brief["state"] == "ready" and brief["mode"] == "local" and len(raw) <= 32000
             assert "projects" not in brief and "发布前必须保留检查记录" in raw.decode()
         brief_paths = (w.home / "views/global/BRIEF.md", w.home / "views/projects" / key / "BRIEF.md")
         assert all(path.is_file() for path in brief_paths)

@@ -26,6 +26,123 @@ class RenderTest(IsolatedTest):
     @author Easy Coding With Qoder
     """
 
+    def test_v031_ac19_theme_lines_escape_and_age_independently(self):
+        """
+        测试任意项目的纯文本主题、Markdown 转义及不随邻居续期的窗口。
+
+        @return 无。
+        """
+        import json
+
+        from easy_memory.compact import compact
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "any-project-name", "任意工作区", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        for kind, text in ((Kind.NOTE, "【设备】主力电脑已完成系统升级。"),
+                           (Kind.TASK, "报销：差旅费用仍待补交凭证。"),
+                           (Kind.NOTE, "【体检】年度检查已预约 <img> [链接](https://example.invalid)。")):
+            add_fact(con, cfg, p, kind, text, AT)
+        compact(con, cfg, AT + 1, force=True, clock=lambda: AT + 1)
+        render_all(con, cfg, AT + 1)
+        project = self.ws.home / "views/projects" / p["project_key"] / "BRIEF.md"
+        overall = self.ws.home / "views/global/BRIEF.md"
+        rendered = overall.read_text()
+        self.assertIn("## 个人长期画像与跨项目偏好", rendered)
+        self.assertIn("\n  - 【报销】", rendered)
+        self.assertIn("\n  - 【设备】", rendered)
+        self.assertIn("\n  - 【体检】", rendered)
+        self.assertIn("&lt;img&gt;", rendered)
+        self.assertNotIn("[链接](", rendered)
+        self.assertIn("\n- 【体检】", project.read_text())
+        self.assertIn("\n- 【设备】", project.read_text())
+        future = AT + 22 * DAY_MS
+        add_fact(con, cfg, p, Kind.NOTE, "【设备】已更新到新系统。", future)
+        compact(con, cfg, future, force=True, clock=lambda: future)
+        render_all(con, cfg, future)
+        for view in (project, overall):
+            text = view.read_text()
+            self.assertIn("【设备】已更新到新系统", text)
+            self.assertIn("【报销】差旅费用仍待补交凭证", text)
+            self.assertNotIn("【体检】", text)
+        data = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
+        self.assertEqual([row["project"] for row in data["workstreams"]], [p["project_key"]])
+
+    def test_v031_b1_07_global_theme_prioritizes_pending_clauses_over_status(self):
+        """
+        全局先保留同主题的待办分句，余量足够才带现状；相邻主题仍独立过窗。
+
+        @return 无。
+        """
+        import json
+
+        from easy_memory.compact import compact
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "multi-clause-task", "合成空间", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        status = "机票已核验"
+        action = "仍需补交发票"
+        for kind, text, at in ((Kind.NOTE, "【体检】年度检查已预约。", AT),
+                               (Kind.TASK, f"【报销】{status}。{action}。", AT),
+                               (Kind.TASK, "【报销】餐费仍需确认。", AT + 1)):
+            add_fact(con, cfg, p, kind, text, at)
+
+        at = AT + 22 * DAY_MS
+        add_fact(con, cfg, p, Kind.NOTE, "【设备】切换至新系统。", at)
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        views = {key: json.loads(text) for key, text in self.ws.query("SELECT project_id,brief_json FROM briefs")}
+        self.assertIn(f"{status}。{action}。", views[pid]["open_items"])
+        summary = views[1]["workstreams"][0]["summary"]
+        self.assertEqual(summary, f"【设备】切换至新系统。\n【报销】餐费仍需确认；{action}；{status}。")
+
+        # 让较新的状态恰好占用剩余预算，只有真正待办能完整装下。
+        at += 1
+        large_status = "【设备】" + "甲" * 243 + "。"
+        add_fact(con, cfg, p, Kind.NOTE, large_status, at)
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        summary = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])["workstreams"][0]["summary"]
+        self.assertLessEqual(len(summary.encode()), 800)
+        self.assertEqual(summary, f"{large_status}\n【报销】餐费仍需确认；{action}。")
+
+    def test_v031_b0_10_global_theme_keeps_independent_open_items_under_budget(self):
+        """
+        全局保留同一主题所有能完整装下的未闭环事项，邻主题仍独立退场。
+
+        @return 无。
+        """
+        import json
+
+        from easy_memory.compact import compact
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "parallel-tasks", "合成空间", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        long_item = "账单仍需确认，" + "账" * 244 + "。"
+        for kind, text, at in ((Kind.NOTE, "【体检】年度检查已预约。", AT),
+                               (Kind.TASK, "【报销】" + long_item, AT),
+                               (Kind.TASK, "【报销】差旅费用仍待补交凭证。", AT + 1),
+                               (Kind.TASK, "【报销】餐费仍需确认。", AT + 2),
+                               (Kind.NOTE, "【设备】主力电脑启动复核。", AT + 3)):
+            add_fact(con, cfg, p, kind, text, at)
+        compact(con, cfg, AT + 5, force=True, clock=lambda: AT + 5)
+        old = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
+        self.assertIn("【体检】", old["workstreams"][0]["summary"])
+
+        at = AT + 22 * DAY_MS
+        add_fact(con, cfg, p, Kind.NOTE, "【设备】切换至新系统。", at)
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        views = {pid: json.loads(body) for pid, body in self.ws.query("SELECT project_id,brief_json FROM briefs")}
+        line = "【报销】餐费仍需确认；差旅费用仍待补交凭证。"
+        self.assertIn(line[:-1], views[pid]["open_items"])
+        self.assertIn(long_item, views[pid]["open_items"])
+        summary = views[1]["workstreams"][0]["summary"]
+        self.assertEqual(summary, "【设备】切换至新系统。\n" + line)
+        self.assertLessEqual(len(summary.encode()), 800)
+
     def test_static_l0_bytes_and_mtime_across_projects_and_dates(self):
         """
         L0 从空库到多项目、跨日期始终字节不变，其他视图仍正确转义。

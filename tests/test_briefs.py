@@ -16,7 +16,7 @@ from easy_memory.diagnostics import record_heartbeat
 from easy_memory.facts import add_fact, register_project
 from easy_memory.models import Kind, ProjectRef
 from easy_memory.render import render_all
-from easy_memory.util import now_ms
+from easy_memory.util import DAY_MS, now_ms
 from tests.fixtures.http_stub import HTTPStub
 from tests.support import AT, IsolatedTest, file_stamp
 from tests.test_budget import job
@@ -42,6 +42,538 @@ class BriefTest(IsolatedTest):
         @return 事实公开标识。
         """
         return self.ws.call("add", text, "--kind", kind, "--cwd", str(cwd or self.ws.project))[0]["public_id"]
+
+    def test_v031_b0_06_mixed_source_message_supports_each_profile_clause(self):
+        """
+        同一真实来源摘录中的本仓规则不连带阻断其他两个画像，在三种整理模式分别核对。
+
+        @return 无。
+        """
+        personal, local, shared = "我偏好中文回复。", "本仓必须使用 Java 17。", "所有项目提交前必须复核。"
+        self._assert_mixed_profile(personal + local + shared, personal, local, shared)
+
+    def test_v031_b1_03_semicolon_separates_independent_profile_clauses(self):
+        """
+        中英文分号分隔的混合消息形成独立事实，三种模式均只上浮非局部画像。
+
+        @return 无。
+        """
+        self._assert_mixed_profile("我偏好中文回复；本仓必须使用 Java 17;所有项目提交前必须复核。",
+                                   "我偏好中文回复", "本仓必须使用 Java 17", "所有项目提交前必须复核。")
+
+    def _assert_mixed_profile(self, message: str, personal: str, local: str, shared: str) -> None:
+        """
+        用真实采集、蒸馏与整理逐级核对混合消息的底表和外发画像。
+
+        @param message 完整合成真人消息。
+        @param personal 独立个人偏好正文。
+        @param local 仅作用于本仓的工程规则。
+        @param shared 可跨项目共用的规则。
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.distill import distill
+        from easy_memory.scan import scan
+
+        cfg, con = self.memory()
+        self.source().thread(text=message)
+        at = AT + 1_400_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        self.assertEqual(distill(con, cfg, at + 2, clock=lambda: at + 2)["facts_created"], 3)
+        self.assertCountEqual(self.ws.query("SELECT kind,body,status FROM facts"),
+                              [("preference", personal, "active"), ("rule", local, "active"), ("rule", shared, "active")])
+        sql = "SELECT brief_json,mode FROM briefs WHERE project_id=1"
+        self.assertEqual(compact(con, cfg, at + 3, force=True, clock=lambda: at + 3)["refreshed"], 2)
+        body, mode = self.ws.query(sql)[0]
+        self.assertEqual((json.loads(body)["preferences"].splitlines(), mode), ([personal, shared], "local"))
+
+        with HTTPStub() as server:
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            for i, (mode, response) in enumerate((("external", valid_response),
+                                                   ("fallback", lambda _: completion({"unexpected": True})))):
+                server.respond = response
+                now = at + 4 + i
+                report = compact(con, cfg, now, selected=1, force=True, clock=lambda: now)
+                self.assertEqual(report["provider_calls"], 1)
+                body, actual = self.ws.query(sql)[0]
+                self.assertEqual((json.loads(body)["preferences"].splitlines(), actual), ([personal, shared], mode))
+                req = request_body(server.requests[-1][3])
+                self.assertEqual([f["text"] for f in req["facts"]], [personal, shared])
+                self.assertIn(local, req["projects"][0]["brief"]["architecture"])
+
+    def test_v031_b0_07_b1_04_model_profile_support_and_duplicates(self):
+        """
+        真实 HTTP 画像有重复、虚构或遗漏时只替换第一栏，唯一且合法的重排原样保留。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "profile-proof", "合成工程", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        portrait, rule, local = "我长期使用 macOS。", "所有项目必须先确认。", "本仓必须使用 Java 17。"
+        add_fact(con, cfg, p, Kind.PREFERENCE, portrait, AT)
+        add_fact(con, cfg, p, Kind.RULE, rule, AT)
+        add_fact(con, cfg, p, Kind.RULE, local, AT)
+        with HTTPStub() as server:
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            rebuilt, reordered = portrait + "\n" + rule, rule + portrait
+            cases = (local, portrait + local + rule, "我长期使用 Linux。", portrait,
+                     "\n".join((portrait, portrait, rule)), reordered)
+            for i, model_profile in enumerate(cases):
+                def respond(payload):
+                    """
+                    返回结构合规但内容不同的模型第一栏，以及合法主线。
+
+                    @param payload 当轮实发全局请求。
+                    @return 已知用量的模拟响应。
+                    """
+                    packet = request_body(payload)
+                    self.assertEqual([f["text"] for f in packet["facts"]], [portrait, rule])
+                    result = candidate(packet)
+                    result["brief"]["preferences"] = model_profile
+                    return completion(result)
+
+                server.respond = respond
+                now = AT + i + 1 + (i // 5) * DAY_MS
+                report = compact(con, cfg, now, selected=1, force=True, clock=lambda: now)
+                with self.subTest(profile=model_profile):
+                    self.assertEqual((report["provider_calls"], report["fallback"], len(server.requests)), (1, 0, i + 1))
+                    raw, mode = self.ws.query("SELECT brief_json,mode FROM briefs WHERE project_id=1")[0]
+                    result = json.loads(raw)
+                    self.assertEqual(mode, "external")
+                    self.assertEqual(result["preferences"], reordered if model_profile == reordered else rebuilt)
+                    self.assertEqual(result["workstreams"][0]["summary"], "合成主线")
+
+    def test_v031_b0_08_closed_task_headings_do_not_signal_pending(self):
+        """
+        工单号及纯标题的显式关闭可关联旧待办，否定和疑问仍保留为未闭环。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "task-title", "任务工程", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        closed = ("待办 OPS-100 核对数据。", "待办：备份仓库。")
+        pending = ("【已完成】待办 OPS-101 尚未确认结果。", "【已完成】待办 OPS-102 是否完成核验？",
+                   "【已关闭】待办 OPS-103 仍需跟进清理。")
+        for title in closed:
+            add_fact(con, cfg, p, Kind.TASK, title, AT)
+            add_fact(con, cfg, p, Kind.TASK, "【已完成】" + title, AT + DAY_MS)
+        for title in pending:
+            add_fact(con, cfg, p, Kind.TASK, title, AT + DAY_MS)
+        for elapsed in (2, 60):
+            now = AT + elapsed * DAY_MS
+            compact(con, cfg, now, force=True, clock=lambda: now)
+            body = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=?", (pid,))[0][0])
+            self.assertTrue(all(title in body["open_items"] for title in pending))
+            for title in closed:
+                self.assertNotIn(title, body["open_items"])
+                self.assertEqual(("【已完成】" + title) in body["deliverables"], elapsed == 2)
+        self.assertEqual(self.ws.query("SELECT count(*) FROM facts WHERE status='active'"), [(7,)])
+
+    def test_v031_b1_05_trailing_closed_status_overrides_only_the_task_heading(self):
+        """
+        从真人采集到双层简报，带标题的后置闭环关联原工单，真实待办仍长期保留。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.distill import distill
+        from easy_memory.scan import scan
+        from easy_memory.util import DAY_MS
+
+        cfg, con = self.memory()
+        source = self.source()
+        old = ("待办 OPS-110 核验订单。", "待办：OPS-102 核对清单。")
+        closed = ("待办 OPS-110 核验订单已完成。", "待办：OPS-102 已关闭。")
+        pending = ("待办 OPS-113 已完成核验，仍需跟进。", "待办：OPS-114 已关闭子项，未完成归档。")
+        source.thread("initial-orders", text="".join(old))
+        source.thread("updated-orders", at=AT + DAY_MS, text="".join(closed + pending))
+        now = AT + 2 * DAY_MS
+        scan(con, cfg, now)
+        scan(con, cfg, now + 1)
+        self.assertEqual(distill(con, cfg, now + 2, clock=lambda: now + 2)["facts_created"], 6)
+        for at in (now + 3, AT + 60 * DAY_MS):
+            compact(con, cfg, at, force=True, clock=lambda: at)
+            project = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id<>1")[0][0])
+            self.assertCountEqual(project["open_items"].splitlines(), pending)
+            for text in closed:
+                self.assertEqual(text in project["deliverables"], at < AT + 21 * DAY_MS)
+            for text in old:
+                self.assertFalse(any(text in section for section in project.values()))
+        overview = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
+        self.assertNotIn("OPS-110", overview["workstreams"][0]["summary"])
+        self.assertNotIn("OPS-102", overview["workstreams"][0]["summary"])
+
+    def test_v031_b0_09_number_lists_are_filtered_before_and_after_topic_conversion(self):
+        """
+        全局本地和 HTTP 均拦截主题标签中的编号表，项目简报和搜索仍保留细节。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.search import search
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "number-topics", "检查空间", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        for kind, fact in ((Kind.DECISION, "发布单号：712301、712302。"),
+                           (Kind.DECISION, "变更单号：912345、912346。"),
+                           (Kind.NOTE, "【设备】新系统进入稳定期。"), (Kind.NOTE, "【体检】已预约年度检查。")):
+            add_fact(con, cfg, p, kind, fact, AT)
+        compact(con, cfg, AT, force=True, clock=lambda: AT)
+        sql = "SELECT brief_json FROM briefs WHERE project_id=?"
+        project = json.loads(self.ws.query(sql, (pid,))[0][0])
+        self.assertIn("712301、712302", project["architecture"])
+        self.assertIn("912345、912346", project["architecture"])
+        self.assertIn("712301、712302", search(con, cfg, "712301", AT)["items"][0]["summary"])
+        local = json.loads(self.ws.query(sql, (1,))[0][0])
+        summary = local["workstreams"][0]["summary"]
+        self.assertIn("【设备】", summary)
+        self.assertIn("【体检】", summary)
+        self.assertNotIn("712301", summary)
+        self.assertNotIn("912345", summary)
+
+        with HTTPStub() as server:
+            def respond(payload):
+                """
+                返回将真实交付编号包到主题标签里的非法全局候选。
+
+                @param payload loopback 服务收到的完整请求。
+                @return 带编号清单的合成响应。
+                """
+                result = candidate(request_body(payload))
+                result["brief"]["workstreams"][0]["summary"] = "【发布单号】712301、712302。\n【变更单号】：912345、912346。"
+                return completion(result)
+
+            server.respond = respond
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            report = compact(con, cfg, AT + 1, selected=1, force=True, clock=lambda: AT + 1)
+            self.assertEqual((report["provider_calls"], report["reasons"]), (1, {"E_CANDIDATE_INVALID": 1}))
+            self.assertEqual(json.loads(self.ws.query(sql, (1,))[0][0]), local)
+
+    def test_v031_b1_06_global_noise_is_identical_for_http_and_plain_fallback(self):
+        """
+        普通全局主线和模型候选都排除编号清单与主题日志；本地回退不恢复被拒内容。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.search import search
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "plain-noise", "检查空间", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        lists = ("发布单号为 712301、712302。", "发布单号：723301 723302 723303。", "变更编号是 912345 912346。")
+        log = "【日志】ERROR jobFailureMarker"
+        facts = (*lists, log + ". DetailContinuation", "日志：WARN systemTraceMarker")
+        safe = "发布 2024 2025 两年的维护计划，版本为 2025.10 和 2026.02。"
+        for text in [*facts, safe]:
+            add_fact(con, cfg, p, Kind.NOTE, text, AT)
+        compact(con, cfg, AT, force=True, clock=lambda: AT)
+        sql = "SELECT brief_json,mode FROM briefs WHERE project_id=?"
+        project = json.loads(self.ws.query(sql, (pid,))[0][0])
+        self.assertTrue(all(text in project["position"] for text in facts))
+        for label in ("712301", "723303", "912345", "jobFailureMarker"):
+            hits = search(con, cfg, label, AT)["items"]
+            self.assertTrue(any(label in hit["summary"] for hit in hits), label)
+        body, mode = self.ws.query(sql, (1,))[0]
+        baseline = json.loads(body)
+        self.assertEqual((baseline["workstreams"][0]["summary"], mode), (safe, "local"))
+
+        with HTTPStub() as server:
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}}, budget={"failure_threshold": 10})
+            for i, text in enumerate((*lists, log, safe), start=1):
+                def respond(payload):
+                    """
+                    返回单个对照候选，避免同时命中另一种噪声规则掩盖问题。
+
+                    @param payload 本机兼容 API 的原始请求。
+                    @return 除主线正文外结构合规的响应。
+                    """
+                    result = candidate(request_body(payload))
+                    result["brief"]["workstreams"][0]["summary"] = text
+                    return completion(result)
+
+                server.respond = respond
+                at = AT + i
+                report = compact(con, cfg, at, selected=1, force=True, clock=lambda: at)
+                raw, mode = self.ws.query(sql, (1,))[0]
+                with self.subTest(summary=text):
+                    reasons = {} if text == safe else {"E_CANDIDATE_INVALID": 1}
+                    self.assertEqual((report["provider_calls"], report["reasons"]), (1, reasons))
+                    self.assertEqual((json.loads(raw), mode), (baseline, "external" if text == safe else "fallback"))
+
+    def test_v031_ac03_full_global_body_and_entries_fit_final_cli_json(self):
+        """
+        用真实 CLI 验证满额正文、长展示名、十个入口和健康提示共同计量。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        at = now_ms() - 100
+        keys = []
+        for i in range(12):
+            root = self.ws.project / f"fixture-{i}"
+            root.mkdir()
+            pid = register_project(con, ProjectRef("manual", f"fixture-{i}", '"' * 256, root))
+            project = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            keys.append(project["project_key"])
+            add_fact(con, cfg, project, Kind.NOTE, '"' * 200 + "有效入口", at - i)
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        body = {"preferences": "", "workstreams": [{"project": k, "summary": "x" * 760} for k in keys]}
+        body["preferences"] = "p" * (10000 - len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()))
+        encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(len(encoded.encode()), 10000)
+        con.execute("UPDATE briefs SET brief_json=? WHERE project_id=1", (encoded,))
+        brief, raw = self.ws.call("brief")
+        self.assertTrue(raw.endswith(b"\n"))
+        self.assertLessEqual(len(raw), 32000)
+        self.assertGreater(len(raw), 16000)
+        self.assertEqual(brief["health_warning"]["code"], "never_synced")
+        self.assertEqual([p["project"] for p in brief["projects"]], keys[:10])
+        self.assertEqual([p["project"] for p in brief["brief"]["workstreams"]], keys)
+        self.assertTrue(all(p["project_name"] == '"' * 256 for p in brief["projects"]))
+
+        args = build_parser().parse_args(["brief"])
+        with patch("easy_memory.briefs.BRIEF_RESPONSE_BYTES", len(raw) - 1):
+            smaller = dispatch(args, self.ws.home, at)
+        self.assertEqual(smaller["brief"], brief["brief"])
+        self.assertEqual(smaller["projects"][:-1], brief["projects"][:-1])
+        self.assertIsNone(smaller["projects"][-1]["summary"])
+        with patch("easy_memory.briefs.BRIEF_RESPONSE_BYTES", 2500):
+            smallest = dispatch(args, self.ws.home, at)
+        self.assertEqual(smallest["projects"], [])
+        self.assertTrue(smallest["limited"] and smallest["truncated"])
+        prefix = [p["project"] for p in smallest["brief"]["workstreams"]]
+        self.assertEqual(prefix, keys[:len(prefix)])
+
+    def test_v031_ac04_local_never_fills_gap_with_short_cold_project(self):
+        """
+        构造装不下的热项和可以填空的冷项，核对同毫秒顺序及单项目下钻。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        at = now_ms() - 100
+        hot, tail = [], None
+        for i in range(14):
+            pid = register_project(con, ProjectRef("manual", f"recency-{i}", f"合成工程 {i}", self.ws.project))
+            p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            text = "况" * 254 + "。" if i < 13 else "冷尾。"
+            if i < 13:
+                hot.append(p["project_key"])
+            else:
+                tail = p["project_key"]
+            add_fact(con, cfg, p, Kind.NOTE, text, at - max(0, i - 1))
+        expected = [*sorted(hot[:2]), *hot[2:12]]
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        global_brief = self.ws.call("brief", "--global")[0]
+        self.assertTrue(global_brief["limited"])
+        self.assertEqual(global_brief["active_projects"], 14)
+        self.assertEqual([row["project"] for row in global_brief["brief"]["workstreams"]], expected)
+        (stored,), = self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")
+        candidate_body = json.loads(stored)
+        candidate_body["workstreams"].append({"project": tail, "summary": "冷尾。"})
+        self.assertLessEqual(len(json.dumps(candidate_body, ensure_ascii=False, separators=(",", ":")).encode()), 10000)
+        self.assertEqual(self.ws.call("brief", "--project", tail)[0]["brief"]["position"], "冷尾。")
+        self.assertEqual(len(self.ws.call("search", "冷尾", "--project", tail)[0]["items"]), 1)
+
+    def test_v031_ac16_closed_tasks_do_not_reopen_after_their_window(self):
+        """
+        保留老决策、否定或疑问形式的未闭环任务和待补材料事故，不复现已关闭旧待办。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "durable-tasks", "任务空间", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        day = 86_400_000
+        samples = ((Kind.DECISION, "核心决策统一使用本机存储。", AT),
+                   (Kind.TASK, "待办 OPS-510 核对修复记录。", AT),
+                   (Kind.TASK, "【已完成】OPS-510 核对修复记录。", AT + 37 * day),
+                   (Kind.TASK, "OPS-512 尚未完成防回归。", AT),
+                   (Kind.TASK, "确认 OPS-513 是否完成归档。", AT),
+                   (Kind.INCIDENT, "报销仍待补交凭证。", AT))
+        for kind, text, when in samples:
+            add_fact(con, cfg, p, kind, text, when)
+        for elapsed in (40, 60):
+            now = AT + elapsed * day
+            compact(con, cfg, now, force=True, clock=lambda: now)
+            args = build_parser().parse_args(["brief", "--project", p["project_key"]])
+            brief = dispatch(args, self.ws.home, now)["brief"]
+            self.assertIn("核心决策", brief["architecture"])
+            for marker in ("OPS-512", "OPS-513", "报销仍待补交"):
+                self.assertIn(marker, brief["open_items"])
+            self.assertNotIn("OPS-510", brief["open_items"])
+            self.assertEqual("OPS-510" in brief["deliverables"], elapsed == 40)
+        self.assertEqual(self.ws.query("SELECT count(*) FROM facts WHERE status='active'"), [(6,)])
+
+    def test_v031_ac17_window_and_policy_invalidate_read_only_then_refresh_locally(self):
+        """
+        跨窗拒绝旧缓存，下一轮仅临时重建或清空并清理受管文件，无新增不计费。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        projects = []
+        for i in range(2):
+            pid = register_project(con, ProjectRef("manual", f"policy-{i}", f"兼容工程{i}", self.ws.project))
+            p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            projects.append(p)
+            add_fact(con, cfg, p, Kind.NOTE, f"一次性记录 {i}", AT)
+        lasting, rolling = projects
+        add_fact(con, cfg, lasting, Kind.RULE, "保留独立长期规范", AT)
+        before = AT + 21 * 86_400_000
+        compact(con, cfg, before, force=True, clock=lambda: before)
+        render_all(con, cfg, before)
+        path = self.ws.home / "views/projects" / rolling["project_key"] / "BRIEF.md"
+        self.assertTrue(path.exists())
+        con.execute("UPDATE briefs SET source_hash=? WHERE project_id=?", ("0" * 64, lasting["id"]))
+
+        with HTTPStub() as server:
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            now = before + 1
+            snapshot = self.ws.snapshot()
+            for p, state in ((lasting, "pending"), (rolling, "empty")):
+                args = build_parser().parse_args(["brief", "--project", p["project_key"]])
+                result = dispatch(args, cfg.home, now)
+                self.assertEqual((result["state"], result["brief"]), (state, None))
+            self.assertEqual(self.ws.snapshot(), snapshot)
+            compact_result = compact(con, cfg, now, clock=lambda: now)
+            self.assertEqual((compact_result["provider_calls"], compact_result["provisional"]), (0, 2))
+            self.assertEqual(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=?", (rolling["id"],)), [(None,)])
+            self.assertGreaterEqual(render_all(con, cfg, now)["removed"], 1)
+            self.assertFalse(path.exists())
+            quiet = compact(con, cfg, now + 1, clock=lambda: now + 1)
+            self.assertEqual((quiet["provider_calls"], quiet["provisional"], quiet["refreshed"]), (0, 0, 0))
+            self.assertEqual(server.requests, [])
+            self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+
+    def test_v031_ac12_profile_independent_of_project_tail_and_deduplicated(self):
+        """
+        画像来自全体可见项目，冷项目显式裁掉后仍保留，排除局部工程约定。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        profile, cross, local = "我长期使用 macOS。", "所有项目提交前必须复核。", "本仓必须使用 Java 17。"
+        cold_key = None
+        for i in range(15):
+            pid = register_project(con, ProjectRef("manual", f"profile-{i}", f"合成画像 {i}", self.ws.project))
+            p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            add_fact(con, cfg, p, Kind.NOTE, "况" * 254 + "。", AT + 200 - i)
+            if i in (13, 14):
+                add_fact(con, cfg, p, Kind.PREFERENCE, profile, AT + 100 - i)
+                add_fact(con, cfg, p, Kind.RULE, local, AT + 80 - i)
+            if i == 14:
+                cold_key = p["project_key"]
+                add_fact(con, cfg, p, Kind.RULE, cross, AT)
+        def get_global():
+            """
+            读取独立数据库连接提供的正式正文。
+
+            @return 当前全局简报 JSON 对象。
+            """
+            return json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
+
+        at = AT + 300
+        compact(con, cfg, at, force=True, clock=lambda: at)
+        brief = get_global()
+        self.assertEqual(brief["preferences"].splitlines(), [profile, cross])
+        self.assertNotIn(local, brief["preferences"])
+        self.assertNotIn(cold_key, [r["project"] for r in brief["workstreams"]])
+        self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=1"), [(0,)])
+        with HTTPStub() as server:
+            def omit(payload):
+                """
+                模型省略第一栏，验证核心从已出包画像确定性补齐。
+
+                @param payload 本机伪服务收到的完整请求。
+                @return 合法留空的第一栏与一个热项目。
+                """
+                packet = request_body(payload)
+                self.assertEqual([f["text"] for f in packet["facts"]], [profile, cross])
+                content = candidate(packet)
+                content["brief"]["preferences"] = "暂无可核实记录。"
+                content["brief"]["workstreams"] = content["brief"]["workstreams"][:1]
+                return completion(content)
+
+            server.respond = omit
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            result = compact(con, cfg, at, selected=1, force=True, clock=lambda: at)
+            self.assertEqual((result["provider_calls"], result["fallback"]), (1, 0))
+            self.assertEqual(get_global()["preferences"].splitlines(), [profile, cross])
+            server.respond = lambda _: completion({"bad": True})
+            result = compact(con, cfg, at + 1, selected=1, force=True, clock=lambda: at + 1)
+            self.assertEqual((result["provider_calls"], result["fallback"]), (1, 1))
+            self.assertEqual(get_global()["preferences"].splitlines(), [profile, cross])
+
+    def test_v031_ac18_global_summary_drops_raw_delivery_noise_only_globally(self):
+        """
+        全局本地和外部候选均不传播明显日志、提交 hash 或编号串，项目仍可下钻。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+        from easy_memory.search import search
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "delivery-noise", "合成持续工程", self.ws.project))
+        p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        details = (f"核对提交 {commit}。", "发布单号：712301、712302。", "ERROR failureMarker")
+        add_fact(con, cfg, p, Kind.NOTE, "项目转入稳定运行。", AT)
+        add_fact(con, cfg, p, Kind.TASK, "下一步核验验收口径。", AT)
+        for text in details:
+            add_fact(con, cfg, p, Kind.DECISION, text, AT)
+        compact(con, cfg, AT, force=True, clock=lambda: AT)
+        project = dispatch(build_parser().parse_args(["brief", "--project", p["project_key"]]), cfg.home, AT)["brief"]
+        self.assertTrue(all(text in project["architecture"] for text in details))
+        self.assertEqual(len(search(con, cfg, commit, AT)["items"]), 1)
+        expected = "项目转入稳定运行。\n下一步核验验收口径。"
+        with HTTPStub() as server:
+            def noisy(payload):
+                """
+                返回包含独立 hash 的模型主线，检查拒绝后只本地生成。
+
+                @param payload 本机伪服务收到的完整请求。
+                @return 超出全局语义边界而结构合法的候选。
+                """
+                self.assertIn("40 位 commit hash", payload["messages"][0]["content"])
+                response = candidate(request_body(payload))
+                response["brief"]["workstreams"][0]["summary"] = details[0]
+                return completion(response)
+
+            server.respond = noisy
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
+                                    {"base_url": server.base, "model": "fixture-model"}})
+            result = compact(con, cfg, AT + 1, selected=1, force=True, clock=lambda: AT + 1)
+            self.assertEqual((result["provider_calls"], result["reasons"]), (1, {"E_CANDIDATE_INVALID": 1}))
+        global_body = dispatch(build_parser().parse_args(["brief", "--global"]), cfg.home, AT + 1)["brief"]
+        self.assertEqual(global_body["workstreams"][0]["summary"], expected)
 
     def test_read_scope_and_lightweight_health_use_only_local_snapshots(self):
         """
@@ -72,7 +604,7 @@ class BriefTest(IsolatedTest):
         self.assertEqual(w.call("brief", "--project", "missing", expected=6)[0]["error"]["code"], "E_NOT_FOUND")
         self.assertEqual(w.call("show", manual)[0]["replaced_by"], None)
         sizes = w.query("SELECT project_id,length(CAST(brief_json AS BLOB)) FROM briefs ORDER BY project_id")
-        self.assertLessEqual(sizes[0][1], 2304)
+        self.assertLessEqual(sizes[0][1], 10000)
         self.assertLessEqual(sizes[1][1], 3072)
 
         with HTTPStub() as server:
@@ -385,7 +917,7 @@ class BriefTest(IsolatedTest):
         self.assertLessEqual(len(raw), 16000)
         self.assertEqual((result["refreshed"], result["provider_calls"]), (61, 0))
         brief, raw = w.call("brief")
-        self.assertLessEqual(len(raw), 12000)
+        self.assertLessEqual(len(raw), 32000)
         self.assertTrue(brief["truncated"])
         self.assertEqual(brief["active_projects"], 60)
         for row in [*result["items"], *brief["projects"], *brief["brief"]["workstreams"]]:

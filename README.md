@@ -34,7 +34,11 @@ emem --json show "$FACT_ID"
 
 `brief` 默认给全局正文及最多十个项目入口，`--global` 只读全局正文。`pending` 表示有输入但无当前正文，`empty` 表示没有有效输入；若 `limited` 或 `truncated` 为真，或正文是 `provisional`，请按需用 `projects`、`recent` 或 `show` 核实。`PROJECT_KEY` 取自 `brief` 或 `projects` 的 `project`，`FACT_ID` 取自事实的 `public_id`。`projects` 默认最多列 20 个项目，按最近有效事实时间排序；`--all` 包含范围内没有有效事实的已登记项目。`recent` 默认最多取 10 条，可用 `-k` / `--limit` 提高到 20；按生效时间排序，生效时间相差不到 1 小时时优先人工和外部蒸馏事实。`--since` 和返回的 `time` 仍以事实发生时间为准。
 
-显式 `--cwd` 要求匹配已登记项目；也可用 `--project KEY`，全局偏好用 `--project global`。两者均省略时，`recent` 浏览全部可见项目，`search` 也搜索全部可见项目但优先当前项目。`search`、`timeline`、`recent` 保留完整公开 ID、可读项目名、状态、估算 token 数和带时区的毫秒时间，只有超出安全上界才缩略摘要或减少条数。`show` 优先一页给出完整正文、版本链与证据定位。四个命令的 UTF-8 JSON 上界（含换行）依次为 8,000、8,000、12,000、16,000 字节；`brief` 的上界为 12,000 字节。`L0.md` 是 576 字节的固定提醒，不含动态数据。
+显式 `--cwd` 要求匹配已登记项目；也可用 `--project KEY`，全局偏好用 `--project global`。两者均省略时，`recent` 浏览全部可见项目，`search` 也搜索全部可见项目但优先当前项目。`search`、`timeline`、`recent` 保留完整公开 ID、可读项目名、状态、估算 token 数和带时区的毫秒时间，只有超出安全上界才缩略摘要或减少条数。`show` 优先一页给出完整正文、版本链与证据定位。四个命令的 UTF-8 JSON 上界（含换行）依次为 8,000、8,000、12,000、16,000 字节；`brief` 的上界为 32,000 字节。`L0.md` 是 576 字节的固定提醒，不含动态数据。
+
+全局简报正文最多 10,000 字节，第一栏汇总稳定个人偏好与跨项目规范；主线按最近业务活动排序，空间不足只省略冷尾，每条最多 800 字节。项目简报仍为 3,072 字节，可保留版本、变更编号和其他核验线索。独立议题足够明确时，简报按主题分行。
+
+一次性事务和已完结任务仅在发生后 21 天内进入简报。超窗不删除事实或搜索索引；新写入的事实不再自动到期，显式 `--expires-at` 和既有到期状态不变。
 
 有明确授权时才补录、纠偏或遗忘。以下为同一条事实的生命周期示例，用实际返回的 ID 替换变量：
 
@@ -61,7 +65,7 @@ emem --json forget "$NEW_FACT_ID"
 | 后台健康与费用 | `emem status`、`emem doctor`、`emem budget` |
 | 生成调度配置 | `emem install-launchd` 仅预览，`emem install-launchd --apply` 只写 plist，不会装载 |
 
-`sync` 依次执行 `scan → distill → compact → render` 并写心跳。整理以新增有效事实计算：满五条，或已有新增且达到 24 小时，才正式刷新；未到门槛时可生成本地临时简报。`compact --dry-run` 只估算，真实 `compact` 需明确授权；`--force` 不绕过隐私或预算。
+`sync` 依次执行 `scan → distill → compact → render` ，在真实任务推进时分段写心跳，整轮结束才更新 `last_sync_at`。整理以新增有效事实计算：满五条，或已有新增且达到 24 小时，才正式刷新；未到门槛时可生成本地临时简报。`compact --dry-run` 只估算，真实 `compact` 需明确授权；`--force` 不绕过隐私或预算。
 
 `brief`、`projects`、`recent` 和 `search` 仅在后台异常时附带 `health_warning`；用 `status` 核查心跳、调度和熔断。`doctor` 不调用模型，`budget` 区分已结算与未知计费。敏感保护、临时简报或单次候选校验失败不单独触发告警。源库暂不可读时不推进失败批次游标，本轮整理不外发；普通渲染失败保留已提交数据库记录，修复相关路径或权限后可重跑 `render`。
 

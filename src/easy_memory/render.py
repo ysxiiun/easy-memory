@@ -155,19 +155,38 @@ def ensure_l0(config: Config) -> None:
 
 def render_brief(item: BriefInput, names: dict[str, str]) -> str:
     """
-    用固定标题渲染已经过有效性复核的 SQLite 正文。
+    逐行转义当前简报，将并列主题渲染为列表而不改变其他受管视图。
 
     @param item 当前可渲染的简报作用域。
     @param names 可见项目的本地展示名称。
     @return 转义后的文件正文，末尾单 LF。
     """
+    def section(text: str) -> str:
+        """
+        单行保持段落格式，多行生成安全的并列条目。
+
+        @param text 已经过有效性复核的栏目纯文本。
+        @return 转义后的段落或 Markdown 列表。
+        """
+        lines = [_markdown(line) for line in text.splitlines()]
+        return "\n".join(f"- {line}" for line in lines) if len(lines) > 1 else (lines[0] if lines else EMPTY_SECTION)
+
     body = item.body
     if item.pid != 1:
         lines = [f"# 项目简报 · {_markdown(item.name)}"]
-        lines.extend(f"## {title}\n\n{_markdown(body[key])}" for key, title in zip(PROJECT_SECTIONS, PROJECT_TITLES))
+        lines.extend(f"## {title}\n\n{section(body[key])}" for key, title in zip(PROJECT_SECTIONS, PROJECT_TITLES))
         return "\n\n".join(lines) + "\n"
-    entries = [f"- {_markdown(names[r['project']])}：{_markdown(r['summary'])}" for r in body["workstreams"]]
-    return ("# 全局工作简报\n\n## 跨项目长期工作风格与偏好\n\n" + _markdown(body["preferences"])
+
+    entries = []
+    for row in body["workstreams"]:
+        name = _markdown(names[row["project"]])
+        details = [_markdown(line) for line in row["summary"].splitlines()]
+        if len(details) == 1:
+            entries.append(f"- {name}：{details[0]}")
+        else:
+            entries.append(f"- {name}：")
+            entries.extend(f"  - {line}" for line in details)
+    return ("# 全局工作简报\n\n## 个人长期画像与跨项目偏好\n\n" + section(body["preferences"])
             + "\n\n## 近期跨项目并行主线地图\n\n" + ("\n".join(entries) or EMPTY_SECTION) + "\n")
 
 

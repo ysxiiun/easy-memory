@@ -262,9 +262,32 @@ def sync(con, config: Config, now: int, *, limit: int = 20) -> dict:
     """
     stages = {}
     failures = []
+    last_progress = heartbeat_error = None
+    throttle = min(30_000, config.schedule["interval_seconds"] * 500)
+
+    def progress(*, force: bool = False, scan_at: int | None = None) -> None:
+        """
+        只在真实推进点刷新心跳，文件写失败不打断已提交的业务阶段。
+
+        @param force 阶段边界是否跳过节流。
+        @param scan_at 本轮已成功的采集观察时间。
+        @return 无。
+        """
+        nonlocal last_progress, heartbeat_error
+        current = now_ms()
+        if not force and last_progress is not None and current - last_progress < throttle:
+            return
+        last_progress = current
+        try:
+            record_heartbeat(config, scan_at=scan_at, progress_at=current)
+        except EmemError as exc:
+            heartbeat_error = exc.code
+
+    progress(force=True)
     for name, work in (("scan", lambda: scan(con, config, now)),
-                       ("distill", lambda: distill(con, config, now_ms(), limit=limit)),
-                       ("compact", lambda: compact(con, config, now_ms(), external_allowed="error" not in stages["scan"])),
+                       ("distill", lambda: distill(con, config, now_ms(), limit=limit, progress=progress)),
+                       ("compact", lambda: compact(con, config, now_ms(), external_allowed="error" not in stages["scan"],
+                                                   progress=progress)),
                        ("render", lambda: render_all(con, load_config(config.home), now_ms()))):
         try:
             stages[name] = work()
@@ -274,7 +297,14 @@ def sync(con, config: Config, now: int, *, limit: int = 20) -> dict:
         except (sqlite3.Error, OSError):
             stages[name] = {"error": "E_STORAGE"}
             failures.append("E_STORAGE")
+        else:
+            if name != "render":
+                progress(force=True, scan_at=now if name == "scan" else None)
+
     sync_at = now_ms()
+    if heartbeat_error:
+        stages["heartbeat"] = {"error": heartbeat_error}
+        failures.append(heartbeat_error)
     reasons = stages["distill"].get("reasons", {})
     compact_reasons = stages["compact"].get("reasons", {})
     sync_error = failures[0] if failures else distill_sync_error(reasons) or compact_sync_error(compact_reasons)
