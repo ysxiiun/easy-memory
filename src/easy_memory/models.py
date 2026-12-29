@@ -174,6 +174,155 @@ class EvidencePacket:
 
 
 @dataclass(frozen=True, slots=True)
+class CompactFact:
+
+    """
+    整理输入中实际发送的完整事实；时序与数据库身份只用于本地校验。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    id: int
+
+    alias: str
+
+    project_id: int
+
+    kind: Kind
+
+    origin: str
+
+    text: str
+
+    digest: str
+
+    occurred_at: int
+
+    recorded_at: int
+
+    @property
+    def order(self) -> tuple[int, int, int]:
+        """
+        提供业务时间、记录时间与内部 ID 构成的严格顺序。
+
+        @return 由旧至新可比较的排序键。
+        """
+        return self.occurred_at, self.recorded_at, self.id
+
+
+@dataclass(frozen=True, slots=True)
+class CompactProject:
+
+    """
+    全局整理中单个项目的匿名输入投影及最近有效事实时间。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    key: str
+
+    sections: tuple[tuple[str, str], ...]
+
+    latest_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class CompactPacket:
+
+    """
+    Stage 2 请求，完整事实编号与全局项目输入独立于 Stage 1 证据协议。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    project: str
+
+    facts: tuple[CompactFact, ...] = ()
+
+    projects: tuple[CompactProject, ...] = ()
+
+    @property
+    def scope(self) -> str:
+        """
+        以匿名全局标识区分两个输出协议。
+
+        @return project 或 global。
+        """
+        return "global" if self.project == "global" else "project"
+
+    @property
+    def max_retirements(self) -> int:
+        """
+        根据实际完整发出的事实数计算项目淘汰额度。
+
+        @return 全局为零；项目为四分之一向下取整，最多二十条。
+        """
+        return 0 if self.scope == "global" else min(20, len(self.facts) // 4)
+
+    @property
+    def max_brief_bytes(self) -> int:
+        """
+        按作用域区分规范 JSON 正文字节预算。
+
+        @return 全局 2304B 或项目 3072B。
+        """
+        return 2304 if self.scope == "global" else 3072
+
+    def payload(self) -> dict[str, Any]:
+        """
+        构造允许传输的 JSON，仅发送临时事实编号和匿名项目标识。
+
+        @return Stage 2 请求对象，不含数据库或来源定位字段。
+        """
+        outgoing = {
+            "schema": 2, "scope": self.scope, "project": self.project,
+            "facts": [{"id": f.alias, "kind": f.kind, "text": f.text, "occurred_at": f.occurred_at,
+                       "manual": f.origin == "manual"} for f in self.facts],
+            "previous_brief": None,
+            "max_retirements": self.max_retirements, "max_brief_bytes": self.max_brief_bytes,
+        }
+        if self.scope == "global":
+            outgoing["projects"] = [{"project": p.key, "brief": dict(p.sections), "latest_at": p.latest_at}
+                                    for p in self.projects]
+        return outgoing
+
+
+@dataclass(frozen=True, slots=True)
+class Retirement:
+
+    """
+    已校验的自动替代关系，不携带模型自由文本理由。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    old_id: int
+
+    replaced_by: int
+
+
+@dataclass(frozen=True, slots=True)
+class CompactResult:
+
+    """
+    结构、引用及边界均已校验的简报及自动替代关系。
+
+    @since 2026-12-28
+    @author Easy Coding With Qoder
+    """
+
+    brief_json: str
+
+    retirements: tuple[Retirement, ...] = ()
+
+    limited: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateFact:
 
     """

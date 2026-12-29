@@ -31,6 +31,7 @@ class HTTPStub:
         self.requests = []
         self.status = 200
         self.body = SUCCESS
+        self.respond = None
         self.declared_length = None
         self.chunked = False
         self.received = threading.Event()
@@ -65,18 +66,19 @@ class HTTPStub:
                 stub.received.set()
                 if stub.hold:
                     stub.release.wait(timeout=5)
+                body = stub.body if stub.respond is None else stub.respond(payload)
                 with suppress(OSError):
                     self.send_response(stub.status)
                     self.send_header("Content-Type", "application/json")
                     if stub.chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                     else:
-                        length = len(stub.body) if stub.declared_length is None else stub.declared_length
+                        length = len(body) if stub.declared_length is None else stub.declared_length
                         self.send_header("Content-Length", str(length))
                     if 300 <= stub.status < 400:
                         self.send_header("Location", stub.base + "/never-follow")
                     self.end_headers()
-                    self.wfile.write(stub.body)
+                    self.wfile.write(body)
 
             def log_message(self, format, *args):
                 """

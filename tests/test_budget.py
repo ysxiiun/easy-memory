@@ -184,7 +184,7 @@ class BudgetTest(IsolatedTest):
         w.call("init")
         self.source().thread(at=time.time_ns() // 1_000_000 - 1_500_000)
         with HTTPStub() as server:
-            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            w.configure(distill={"provider": "openai_compatible",
                                  "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             w.call("scan")
             self.assertEqual(w.call("scan")[0]["queued"], 1)
@@ -213,7 +213,7 @@ class BudgetTest(IsolatedTest):
         old, new = "旧版发布必须记录检查。", "新版发布必须验证清单。"
         source.thread("append", at=at, text=old)
         with HTTPStub() as server:
-            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            w.configure(distill={"provider": "openai_compatible",
                                  "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             w.call("scan")
             self.assertEqual(w.call("scan")[0]["queued"], 1)
@@ -274,7 +274,7 @@ class BudgetTest(IsolatedTest):
         @param budget 覆盖的预算参数。
         @return 真实配置与记忆库连接。
         """
-        cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+        cfg, con = self.memory(distill={"provider": "openai_compatible",
                                        "openai_compatible": {"base_url": "http://127.0.0.1:1/v1", "model": "fixture"}},
                                budget=budget)
         source = self.source()
@@ -327,7 +327,7 @@ class BudgetTest(IsolatedTest):
                      ("qoder_cli", {"executable": str(w.root / "missing-executable")}, 0, "E_PROVIDER_EXECUTABLE", 2))
             for provider, settings, expected, reason, count in cases:
                 with self.subTest(provider=provider, reason=reason):
-                    w.configure(distill={"provider": provider, "external_projects": ["fixture-project"], provider: settings},
+                    w.configure(distill={"provider": provider, provider: settings},
                                 budget={"daily_calls": 1})
                     before = w.snapshot()
                     preview, _ = w.call("distill", "--dry-run")
@@ -348,7 +348,7 @@ class BudgetTest(IsolatedTest):
         start = AT + 1_500_000
         _, con = self.queue_clock_jobs(start, 3)
         with HTTPStub() as server:
-            options = {"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            options = {"provider": "openai_compatible",
                        "openai_compatible": {"base_url": server.base, "model": "fixture"}}
             rates = {"input_micro_cny_per_million_tokens": 1_000_000, "output_micro_cny_per_million_tokens": 1_000_000}
             cfg = w.configure(distill=options, budget=rates)

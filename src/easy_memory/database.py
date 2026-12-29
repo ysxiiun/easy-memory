@@ -56,7 +56,7 @@ def connect_read(path: Path) -> sqlite3.Connection:
     con = _connect(path, writable=False)
     try:
         version = schema_version(con)
-        if version != SCHEMA_VERSION:
+        if not 1 <= version <= SCHEMA_VERSION:
             raise EmemError("E_SCHEMA_VERSION" if version else "E_NOT_INITIALIZED")
         return con
     except BaseException:
@@ -64,29 +64,36 @@ def connect_read(path: Path) -> sqlite3.Connection:
         raise
 
 
-def connect_write(path: Path, *, initialize: bool = False) -> sqlite3.Connection:
+def connect_write(path: Path, *, initialize: bool = False, on_migrate=None) -> sqlite3.Connection:
     """
-    打开写连接；只有 init 可建库和迁移，调用方需持写锁。
+    打开持锁写连接并升级既有库；只有 init 能建库和启用 WAL。
 
     @param path 当前记忆库绝对路径。
     @param initialize 是否允许初始化以及设置 WAL。
+    @param on_migrate 从既有版本成功迁移后可执行的文件同步回调。
     @return 写连接，调用者负责关闭。
-    @throws EmemError 库未初始化、版本不兼容或无法启用 WAL。
+    @throws EmemError 未初始化、版本不兼容、迁移失败或无法启用 WAL。
     """
     if initialize and not path.exists():
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
     con = _connect(path, writable=True)
     try:
-        if initialize:
+        version = schema_version(con)
+        if version > SCHEMA_VERSION:
+            raise EmemError("E_SCHEMA_VERSION")
+        if not version and not initialize:
+            raise EmemError("E_NOT_INITIALIZED")
+        if version < SCHEMA_VERSION:
             migrate(con)
-            if con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
-                raise EmemError("E_STORAGE")
-        else:
-            version = schema_version(con)
-            if version != SCHEMA_VERSION:
-                raise EmemError("E_SCHEMA_VERSION" if version else "E_NOT_INITIALIZED")
+            if version and on_migrate is not None:
+                on_migrate()
+        if initialize and con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+            raise EmemError("E_STORAGE")
         return con
+    except sqlite3.Error:
+        con.close()
+        raise EmemError("E_STORAGE") from None
     except BaseException:
         con.close()
         raise
@@ -141,3 +148,28 @@ def bump_revision(con: sqlite3.Connection) -> None:
     @return 无。
     """
     con.execute("UPDATE view_state SET revision=revision+1 WHERE id=1")
+
+
+def invalidate_briefs(con: sqlite3.Connection, project_ids: set[int], *, pending_global: bool = False,
+                      include_global: bool = True) -> None:
+    """
+    清空受影响的正文而保留正式基线，调用方在同一事务同步视图修订。
+
+    @param con 当前 v2 写事务。
+    @param project_ids 受影响的内部项目 ID 集合。
+    @param pending_global 是否为正式项目刷新，须持久标记全局联动。
+    @param include_global 是否连带清空全局正文；已逐一核对依赖时可关闭。
+    @return 无。
+    """
+    if not project_ids:
+        return
+    if pending_global:
+        con.execute("""
+            INSERT INTO briefs(project_id,pending_global) VALUES(1,1)
+            ON CONFLICT(project_id) DO UPDATE SET pending_global=1
+            """)
+    scopes = project_ids | {1} if include_global or pending_global else project_ids
+    con.executemany("""
+        UPDATE briefs SET brief_json=NULL, source_hash=NULL, generated_at=NULL, provider=NULL,
+          mode=NULL, fallback_reason=NULL, limited=0 WHERE project_id=? AND brief_json IS NOT NULL
+        """, ((pid,) for pid in scopes))

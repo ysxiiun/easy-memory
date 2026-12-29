@@ -10,9 +10,12 @@ import json
 import secrets
 
 from easy_memory.distill import distill
-from easy_memory.preprocess import build_packet, classify_sensitivity, extract_paths, sanitize_text
+from easy_memory.preprocess import (
+    ABS_REFERENCE, _iter_url_spans, build_packet, classify_sensitivity, extract_compact_paths, extract_paths, sanitize_text,
+)
 from easy_memory.render import render_all
 from easy_memory.scan import scan
+from easy_memory.validation import local_path
 from tests.fixtures.http_stub import HTTPStub
 from tests.support import AT, IsolatedTest
 
@@ -61,6 +64,244 @@ class PreprocessTest(IsolatedTest):
         self.assertEqual(extract_paths(prose + "、".join(sorted(examples))), examples)
         self.assertEqual(extract_paths("不能用 src / fake.py 替代"), {"src / fake.py"})
 
+    def test_b2_01_cjk_adjacent_absolute_paths_keep_sentence_boundaries(self):
+        """
+        从存量正文提取独立路径，同时保留句读、正常网址及斜杠并列语句。
+
+        @return 无。
+        """
+        cases = (
+            ("日志置于", "/opt/acme-b2/private-dir", "[本地路径]"),
+            ("目录 ", "/opt/acme-b2/other", "[本地路径]"),
+            ("查看", "/etc/hosts", "[本地路径]"),
+            ("查看", "/tmp/a", "[本地路径]"),
+            ("查看", "/tmp", "[本地路径]"),
+            ("查看", "/team-zone/infra", "[本地路径]"),
+            ("目录", r"C:\staging\app.cfg", "[本地路径]"),
+            ("查看", r"..\staging\app.cfg", "[本地路径]"),
+            ("配置", "~/copy/tool", "~/copy/tool"),
+        )
+        for prefix, path, replacement in cases:
+            for punctuation in "。，；）】":
+                with self.subTest(path=path, punctuation=punctuation):
+                    body = prefix + path + punctuation
+                    expected = {path.replace("\\", "/")}
+                    self.assertEqual(extract_paths(body), expected)
+                    self.assertEqual(extract_compact_paths(body), expected)
+                    self.assertEqual(sanitize_text(body).text, prefix + replacement + punctuation)
+
+        prose = ("实付/实收、研发/测试/上线、高/中/低、src/core.py、gpt-6.3-astra/high、"
+                 "查看https://example.invalid/指南/opt/current。")
+        self.assertEqual(sanitize_text(prose).text, prose)
+        self.assertEqual(extract_paths(prose), {"src/core.py", "gpt-6.3-astra/high"})
+        self.assertEqual(extract_compact_paths(prose), {"src/core.py", "gpt-6.3-astra/high"})
+        root = self.ws.project
+        self.assertEqual(sanitize_text(f"部署目录{root}。", project=root).text, "部署目录项目目录。")
+        self.assertEqual(sanitize_text(f"查看{root}/src/core.py。", project=root).text, "查看./src/core.py。")
+
+    def test_b3_01_absolute_references_accept_colons_and_punctuation(self):
+        """
+        半角分隔不挡住本地路径，盘符和句读不得被误当成路径的一部分。
+
+        @return 无。
+        """
+        path = "/opt/acme-b3/private-dir"
+        cases = [(prefix, path, "[本地路径]")
+                 for prefix in ("日志置于:", "日志置于：", "日志置于: ", "path=", "path:", ",", ";", "(", "[", "{")]
+        cases += [("部署目录:", root + "/excluded-tree-701/infra", "[本地路径]")
+                  for root in ("/tmp/fixture", "/private/tmp/fixture")]
+        cases += [("查看:", ref, "[本地路径]") for ref in (r"C:\secret\dir", "C:/secret/dir", "../secret/dir")]
+        cases.append(("查看:", "~/secret/dir", "~/secret/dir"))
+
+        for prefix, reference, replacement in cases:
+            with self.subTest(prefix=prefix, reference=reference):
+                text = prefix + reference + "。"
+                self.assertEqual(ABS_REFERENCE.findall(text), [reference])
+                expected = {reference.replace("\\", "/")}
+                self.assertEqual(extract_paths(text), expected)
+                self.assertEqual(extract_compact_paths(text), expected)
+                self.assertEqual(sanitize_text(text).text, prefix + replacement + "。")
+
+        host = "example.com"
+        prose = "、".join(("src/core.py", f"https://{host}/a/b", f"https://{host}:8443/a/b", f"{host}/foo",
+                         f"{host}:8443/a/b", "实付/实收", "研发/测试/上线", "gpt-6.3-astra/high")) + "。"
+        self.assertEqual(ABS_REFERENCE.findall(prose), [])
+        self.assertEqual(sanitize_text(prose).text, prose)
+        self.assertEqual(extract_paths(prose), {"src/core.py", "gpt-6.3-astra/high"})
+        self.assertEqual(extract_compact_paths(prose), {"src/core.py", "gpt-6.3-astra/high"})
+
+    def test_b2_02_and_03_file_references_share_line_suffix_and_boundary(self):
+        """
+        行号从同一字面语法剥除，反引号中的完整文件名单独核对。
+
+        @return 无。
+        """
+        cases = (
+            ("复核 `forged.xyz#L5`。", {"forged.xyz"}),
+            ("复核 `forged.tar.gz#L10-L18`。", {"forged.tar.gz"}),
+            ("复核 `fake file.xyz`。", {"fake file.xyz"}),
+            ("复核 `fake file.toml`。", {"fake file.toml"}),
+            ("复核 ` 中文 文件.toml:8-12 `。", {"中文 文件.toml"}),
+            ("复核 `src/core.py#L12`。", {"src/core.py"}),
+            ("复核 `config.toml:12`。", {"config.toml"}),
+            ("复核config.toml:12。", {"config.toml"}),
+            ("复核 config.toml:12。", {"config.toml"}),
+            ("复核forged.xyz#L5。", {"forged.xyz"}),
+            ("复核forged.tar.gz#L10-L18。", {"forged.tar.gz"}),
+            ("`v0.3.0`、`0.3.0`、`fn(stableSymbol).vue`、`https://example.invalid/doc.vue#L2`。", set()),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(extract_compact_paths(body), expected)
+
+    def test_b3_02_file_coordinates_and_unmatched_backtick_content_are_checked(self):
+        """
+        完整的行列标记不进入文件名，未命中的反引号块仍按裸文件规则提取。
+
+        @return 无。
+        """
+        suffixes = (":5", ":12-18", ":12:3", ":5:7", ":12:3-14:5", "#L5", "#L10-L18", "#L10-18", "#L10C3", "#L10C3-L18C5")
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(extract_compact_paths(f"复核:forged.xyz{suffix}。"), {"forged.xyz"})
+                self.assertEqual(extract_compact_paths(f"复核`forged.xyz{suffix}`。"), {"forged.xyz"})
+                self.assertEqual(extract_paths(f"复核 src/core.py{suffix}。"), {"src/core.py"})
+
+        cases = (
+            ("复核:config.toml:12:3。", {"config.toml"}),
+            ("复核` 中文 文件.toml:12:3 `。", {"中文 文件.toml"}),
+            ("复核`检查 (forged.xyz:5:7) 后确认`。", {"forged.xyz"}),
+            ("复核`检查 (forged.py) 后确认`。", {"forged.py"}),
+            ("复核:example.invalid:8443、`https://example.invalid/forged.xyz:5:7`。", set()),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(extract_compact_paths(text), expected)
+
+    def test_r2_b0_01_url_boundary_does_not_hide_adjacent_local_references(self):
+        """
+        ASCII 网址在外部括号和中文处结束，保留合法网址中的成对括号、查询和片段。
+
+        @return 无。
+        """
+        host, wiki = "example.com", "en.wikipedia.org"
+        url = f"https://{host}/a/b"
+        path = "/opt/acme-r2/private-dir"
+        prefixes = (f"参考({url})", f"参考[{url}]", f"参考{{{url}}}", f"参考{url}", f'"参考({url})')
+        for prefix in prefixes:
+            suffix = '。"' if prefix.startswith('"') else "。"
+            text = f"{prefix}日志置于:{path}{suffix}"
+            with self.subTest(prefix=prefix):
+                self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [url])
+                self.assertEqual(sanitize_text(text).text, f"{prefix}日志置于:[本地路径]{suffix}")
+                self.assertEqual(extract_paths(text), {path})
+                self.assertEqual(extract_compact_paths(text), {path})
+
+        for safe in (f"https://{host}:8443/a/b", f"https://{wiki}/wiki/Python_(language)", f"{url}?x=1&y=2#sec",
+                     f"{url}?tag[]=ok", f"{url}/%E6%8C%87%E5%8D%97"):
+            with self.subTest(url=safe):
+                text = f"参考({safe}?!),。"
+                self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [safe])
+                self.assertEqual(sanitize_text(text).text, text)
+                self.assertEqual(extract_paths(text), set())
+                self.assertEqual(extract_compact_paths(text), set())
+
+        iri = f"https://{host}/指南/opt/current"
+        text = f"{iri}。日志置于:{path}。"
+        self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [iri])
+        self.assertEqual(sanitize_text(text).text, f"{iri}。日志置于:[本地路径]。")
+        self.assertEqual(extract_compact_paths(text), {path})
+
+    def test_r2_b0_02_unicode_filenames_respect_delimiters_and_source_names(self):
+        """
+        区分完整 Unicode 文件名与紧邻中文动词的 ASCII 文件名，网址不吞并后续引用。
+
+        @return 无。
+        """
+        host = "example.com"
+        suffixes = (
+            ("复核:伪造.py:12。", "伪造.py"), ("复核:伪造.xyz#L5。", "伪造.xyz"),
+            ("复核 伪造2026.xyz:5:7。", "伪造2026.xyz"), ("复核:伪造.py。", "伪造.py"),
+            ("复核:伪造2026.py:12。", "伪造2026.py"), ("复核config.toml:12。", "config.toml"),
+            ("复核 复核config.toml:12。", "复核config.toml"), ("复核:中文配置.toml:12。", "中文配置.toml"),
+            ("中文配置.toml。", "中文配置.toml"), ("复核:résumé_v2.PY:12:3。", "résumé_v2.PY"),
+        )
+        for text, filename in suffixes:
+            with self.subTest(text=text):
+                self.assertEqual(extract_compact_paths(text), {filename})
+
+        for ref, filename in (("forged.xyz#L5", "forged.xyz"), ("forged.py:12", "forged.py"),
+                              ("config.toml:12", "config.toml"), ("中文配置.toml:12", "中文配置.toml")):
+            with self.subTest(ref=ref):
+                self.assertEqual(extract_compact_paths(f"参考(https://{host}/a/b)复核:{ref}。"), {filename})
+
+    def test_r2_b1_01_double_slashes_separate_local_roots_from_web_urls(self):
+        """
+        双斜杠可引出本机根，平衡括号属于路径；明确的网络主机仍是网址。
+
+        @return 无。
+        """
+        cases = (("日志目录=", "//opt/acme-r2/secondary"), ("部署目录=", "//tmp/fixture/./excluded-tree-(701)"))
+        for prefix, path in cases:
+            with self.subTest(path=path):
+                text = prefix + path + "。"
+                self.assertEqual(sanitize_text(text).text, prefix + "[本地路径]。")
+                self.assertEqual(extract_paths(text), {path})
+                self.assertEqual(extract_compact_paths(text), {path})
+                self.assertTrue(local_path(path))
+
+        host = "example.com"
+        url = f"//{host}/a/(b)/d"
+        text = f"参考 [{url}]。"
+        self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [url])
+        self.assertEqual(sanitize_text(text).text, text)
+        self.assertEqual(extract_compact_paths(text), set())
+        self.assertEqual(extract_paths(f"[网页]({url})。"), set())
+
+    def test_r2_b1_02_unicode_locations_follow_general_delimiters(self):
+        """
+        通用标点和全角坐标可引出完整文件名，无显式分隔的 ASCII 引用不被合并。
+
+        @return 无。
+        """
+        host = "example.com"
+        url = f"https://{host}/a/b"
+        cases = (
+            (f"参考({url})伪造.py:12。", "伪造.py"), (f"参考({url})伪造.xyz#L5。", "伪造.xyz"),
+            ("复核《伪造.py:12》。", "伪造.py"), ("复核《伪造.xyz#L5》。", "伪造.xyz"),
+            ("复核:伪造.xyz：12。", "伪造.xyz"), ("复核〈伪造.xyz：12：3〉。", "伪造.xyz"),
+            ("复核—伪造.xyz:12。", "伪造.xyz"), ("复核:伪造config.toml:12。", "伪造config.toml"),
+            ("复核 伪造config.toml:12。", "伪造config.toml"), ("复核config.toml:12。", "config.toml"),
+        )
+        for text, filename in cases:
+            with self.subTest(text=text):
+                self.assertEqual(extract_compact_paths(text), {filename})
+
+    def test_r2_b1_04_url_spans_preserve_nested_pairs_and_stop_at_outer_delimiters(self):
+        """
+        保留网址内部多层配对括号和明确分隔的国际化段，不吞末尾括号及本地引用。
+
+        @return 无。
+        """
+        host = "example.com"
+        base = f"https://{host}"
+        for url in (f"{base}/a/(b(c))/d", f"{base}/a/[(b[c])]/d", f"{base}/a/(b)/d",
+                    f"{base}:8443/a/b", f"{base}/指南?查询#片段/x"):
+            with self.subTest(url=url):
+                text = f"参考({url}!)。"
+                self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [url])
+                self.assertEqual(sanitize_text(text).text, text)
+                self.assertEqual(extract_paths(text), set())
+                self.assertEqual(extract_compact_paths(text), set())
+
+        path = "/opt/acme-r2/private-dir"
+        url = base + "/a/(b(c))/d"
+        for tail in (")", "]", "(悬挂"):
+            text = f"参考{url}{tail}日志置于:{path}。"
+            self.assertEqual([text[left:right] for left, right in _iter_url_spans(text)], [url])
+            self.assertEqual(sanitize_text(text).text, f"参考{url}{tail}日志置于:[本地路径]。")
+            self.assertEqual(extract_compact_paths(text), {path})
+
     def test_cleaning_structures_before_evidence(self):
         """
         清除推理、工具、附件、补丁、私钥、长编码、控制字符及绝对地址。
@@ -92,7 +333,7 @@ class PreprocessTest(IsolatedTest):
         @return 无。
         """
         sentinel = secrets.token_hex(17)
-        cfg, con = self.memory(distill={"provider": "qoder_cli", "external_projects": ["fixture-project"],
+        cfg, con = self.memory(distill={"provider": "qoder_cli",
                                          "qoder_cli": {"executable": str(self.ws.root / "no-external-program")}})
         self.source().thread(text=f"发布前必须执行校验。\napi_key={sentinel}\n<attachment>{sentinel}</attachment>")
         scan(con, cfg, AT + 1_300_000)
@@ -159,7 +400,7 @@ class PreprocessTest(IsolatedTest):
         forbidden = (sentinel, encoded, *mime.splitlines(), *pem_lines,
                      "禁止片段必须保留", "工具输出必须保留", "不留多词凭证尾部")
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             source = self.source()
             clean_facts = [f"编号 {i} 的检查必须执行。" for i in range(len(fragments))]
@@ -219,7 +460,7 @@ class PreprocessTest(IsolatedTest):
         expected, forbidden = {}, set()
         now = AT + 1_300_000
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             source = self.source()
             for size in (58, 59, 60, 61):
@@ -330,7 +571,7 @@ class PreprocessTest(IsolatedTest):
         self.assertEqual(clean.text, surrounding)
 
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             source = self.source()
             for name, (text, expected) in cases.items():
@@ -384,7 +625,7 @@ class PreprocessTest(IsolatedTest):
         self.assertEqual(sanitize_text(safe_json).text, safe_json)
         self.assertFalse(sanitize_text(safe_json).sensitive)
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": {"base_url": server.base, "model": "fixture"}})
             source = self.source()
             expected = {}

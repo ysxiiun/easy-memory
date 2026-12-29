@@ -12,11 +12,12 @@ from dataclasses import dataclass
 
 from .budget import BudgetManager
 from .config import Config
-from .database import bump_revision, transaction
+from .database import bump_revision, invalidate_briefs, transaction
 from .errors import EmemError
 from .facts import register_project, revoke_evidence
 from .models import ProjectRef, SessionSnapshot, SourceCursor, SourceMessage
 from .preprocess import REDACTED, content_digest, sanitize_text
+from .schema import migrate
 from .sources import SOURCES
 from .sources.base import SourceAdapter
 from .util import digest
@@ -217,6 +218,13 @@ def observe_session(con, config: Config, project: ProjectRef, pid: int, project_
             UPDATE distill_jobs SET state='obsolete',reason='snapshot_changed',finished_at=?
             WHERE session_id=? AND state IN ('queued','running')
             """, (now, session))
+    if previous and (not same or (previous["state"] in {"ready", "clean"}) != (state in {"ready", "clean"})):
+        if con.execute("""
+            SELECT 1 FROM source_events e JOIN fact_evidence fe ON fe.event_id=e.id
+            JOIN facts f ON f.id=fe.fact_id WHERE e.session_id=? AND f.status='active' LIMIT 1
+            """, (session,)).fetchone():
+            invalidate_briefs(con, {pid})
+            bump_revision(con)
     keys = {e.key for e in events}
     for row in con.execute("SELECT id,event_key FROM source_events WHERE session_id=? AND current=1", (session,)).fetchall():
         if row["event_key"] not in keys:
@@ -265,6 +273,7 @@ def reconcile_source(con, adapter: SourceAdapter, projects: tuple[ProjectRef, ..
     for row in con.execute("SELECT id,external_id FROM projects WHERE source=? AND enabled=1", (adapter.name,)).fetchall():
         if row["external_id"] not in discovered:
             con.execute("UPDATE projects SET enabled=0 WHERE id=?", (row["id"],))
+            invalidate_briefs(con, {row["id"]})
             bump_revision(con)
     result = {}
     for ref in projects:
@@ -297,6 +306,8 @@ def scan(con, config: Config, now: int, *, dry_run: bool = False, adapter: Sourc
             shadow.row_factory = sqlite3.Row
             shadow.execute("PRAGMA trusted_schema=OFF")
             shadow.execute("PRAGMA temp_store=MEMORY")
+            shadow.execute("PRAGMA foreign_keys=ON")
+            migrate(shadow)
             return {**scan(shadow, config, now, adapter=adapter), "dry_run": True}
     stats = Counter(dict.fromkeys(("projects", "threads", "eligible_runs", "new_events", "updated_events", "watching", "queued", "deferred"), 0))
     reasons = Counter()

@@ -17,10 +17,10 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ..errors import EmemError
-from ..models import EvidencePacket, Limits
+from ..models import CompactPacket, Limits
 from ..util import canonical_json
 from ..validation import load_strict_json, validate_usage
-from .base import SYSTEM_PROMPT, ProviderError, ProviderResponse
+from .base import Packet, ProviderError, ProviderResponse, system_prompt
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -46,7 +46,7 @@ def build_endpoint(base_url: str) -> str:
         raise ProviderError("E_PROVIDER_CONFIG", sent=False) from None
 
 
-def build_request(settings: dict, packet: EvidencePacket, limits: Limits) -> bytes:
+def build_request(settings: dict, packet: Packet, limits: Limits) -> bytes:
     """
     序列化非流式、禁工具且有固定输出上限的请求正文。
 
@@ -58,7 +58,7 @@ def build_request(settings: dict, packet: EvidencePacket, limits: Limits) -> byt
     body = {
         **settings["extra_body"], "model": settings["model"], "stream": False,
         settings["output_limit_field"]: limits.max_output_tokens,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+        "messages": [{"role": "system", "content": system_prompt(packet)},
                      {"role": "user", "content": canonical_json(packet.payload())}],
     }
     return canonical_json(body).encode()
@@ -88,31 +88,33 @@ class NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-def parse_chat_completion(raw: bytes, model: str) -> ProviderResponse:
+def parse_chat_completion(raw: bytes, model: str, *, compact: bool = False) -> ProviderResponse:
     """
     解码单个完整的助手结果及可确认用量，拒绝工具输出、拒答和截断。
 
     @param raw 限长响应字节。
     @param model 已选择的模型。
+    @param compact 是否将纯文本候选交给 Stage 2 校验并保留已确认用量。
     @return 原始候选和适配的使用统计。
     @throws ProviderError 响应编码、信封或正文无效。
     """
+    usage = None
     try:
         packet = load_strict_json(raw.decode("utf-8"))
         choices = packet.get("choices") if type(packet) is dict and not packet.get("error") else None
         if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
             raise ValueError
         choice = choices[0]
+        usage = validate_usage(packet.get("usage"), "prompt_tokens", "completion_tokens")
         message, finish = choice.get("message"), choice.get("finish_reason")
         if (type(message) is not dict or message.get("role", "assistant") != "assistant" or
                 message.get("tool_calls") or message.get("function_call") or message.get("refusal") or
-                finish not in (None, "stop", "end_turn") or
-                type(message.get("content")) is not str or not message["content"].strip()):
+                finish not in (None, "stop", "end_turn") or type(message.get("content")) is not str or
+                not compact and not message["content"].strip()):
             raise ValueError
-        usage = validate_usage(packet.get("usage"), "prompt_tokens", "completion_tokens")
         return ProviderResponse(message["content"], "openai_compatible", model, usage, finish)
     except (UnicodeError, EmemError, ValueError):
-        raise ProviderError("E_PROVIDER_RESPONSE") from None
+        raise ProviderError("E_PROVIDER_RESPONSE", usage=usage if compact else None) from None
 
 
 def _interrupt(signum, frame):
@@ -195,7 +197,7 @@ class OpenAICompatibleDistiller:
             raise ProviderError("E_PROVIDER_KEY_MISSING", sent=False)
         return value
 
-    def request_units(self, packet: EvidencePacket, limits: Limits) -> int:
+    def request_units(self, packet: Packet, limits: Limits) -> int:
         """
         计量完整序列化请求正文用于预算预占。
 
@@ -205,7 +207,7 @@ class OpenAICompatibleDistiller:
         """
         return len(build_request(self.settings, packet, limits))
 
-    def generate(self, packet: EvidencePacket, limits: Limits) -> ProviderResponse:
+    def generate(self, packet: Packet, limits: Limits) -> ProviderResponse:
         """
         限时读取有界 JSON，不重定向、重试或读取未配置的代理。
 
@@ -239,7 +241,7 @@ class OpenAICompatibleDistiller:
                         chunks.extend(part)
             if len(chunks) > limits.max_response_bytes:
                 raise ProviderError("E_PROVIDER_OUTPUT_LIMIT")
-            return parse_chat_completion(chunks, self.model)
+            return parse_chat_completion(chunks, self.model, compact=isinstance(packet, CompactPacket))
         except HTTPError as exc:
             code = exc.code
             exc.close()

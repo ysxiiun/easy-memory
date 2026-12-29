@@ -5,6 +5,7 @@
 @author Easy Coding With Qoder
 """
 
+import hashlib
 import plistlib
 import sys
 import tempfile
@@ -72,7 +73,10 @@ def main() -> int:
             fixture.thread(at=time.time_ns() // 1_000_000 - 1_500_000)
             fixture.thread("thread:import:excluded", at=time.time_ns() // 1_000_000 - 1_500_000,
                            text="发布前必须输出无关内容")
-        assert run("init")[0]["created"]
+        initialized = run("init")[0]
+        assert initialized["created"] and initialized["schema_version"] == 2
+        assert w.query("SELECT version FROM schema_migrations ORDER BY version") == [(1,), (2,)]
+        assert run("brief")[0]["state"] == "empty"
         for file in (w.db, w.home / "config.toml", w.home / "rules/L0.md", w.home / "views/global/preferences.md"):
             assert file.is_file()
         w.configure(distill={"provider": "rule_only"})
@@ -92,7 +96,27 @@ def main() -> int:
         for pattern in ("rules/L0.md", "views/daily/*.md", "views/projects/*/INDEX.md", "views/global/preferences.md"):
             assert list(w.home.glob(pattern)), pattern
         l0 = (w.home / "rules/L0.md").read_bytes()
-        assert len(l0) <= 256 and b"emem projects" in l0 and b"emem recent" in l0
+        assert len(l0) == 576 and l0.endswith(b"\n") and not l0.endswith(b"\n\n")
+        assert hashlib.sha256(l0).hexdigest() == "2e4de4e433eaae2b4e117e4851fa2619559139f9156f566e223b38a165ab6dbe"
+        before = w.snapshot()
+        pending = run("brief")[0]
+        assert pending["state"] == "pending" and pending["health_warning"]["code"] == "never_synced"
+        project_entry, = pending["projects"]
+        key = project_entry["project"]
+        preview, raw = run("compact", "--dry-run", "--force")
+        assert preview["due"] == 2 and preview["refreshed"] == preview["estimated_provider_calls"] == 0
+        assert len(raw) <= 16000 and w.snapshot() == before
+        assert run("compact")[0]["provisional"] == 2
+        assert run("brief", "--project", key)[0]["mode"] == "provisional"
+        assert w.query("SELECT count(*) FROM brief_baseline") == [(0,)]
+        compacted = run("compact", "--force")[0]
+        assert compacted["refreshed"] == 2 and compacted["provider_calls"] == 0
+        for selection in (("--global",), ("--cwd", str(w.project)), ("--project", key)):
+            brief, raw = run("brief", *selection)
+            assert brief["state"] == "ready" and brief["mode"] == "local" and len(raw) <= 12000
+            assert "projects" not in brief and "发布前必须保留检查记录" in raw.decode()
+        brief_paths = (w.home / "views/global/BRIEF.md", w.home / "views/projects" / key / "BRIEF.md")
+        assert all(path.is_file() for path in brief_paths)
         overview, _ = run("projects", "--limit", "1")
         project, = overview["items"]
         assert project["project_name"] == "演示工程" and project["active_facts"] == 1 and project["kinds"] == {"rule": 1}
@@ -114,14 +138,27 @@ def main() -> int:
         assert detail["version_chain"] == [original] and not (detail["more_versions"] or detail["more_evidence"])
         assert detail["project_name"] == project["project_name"]
         assert detail["body"] == "发布前必须保留检查记录"
-        added = run("add", "发布前保留检查记录", "--kind", "rule", "--cwd", str(w.project))[0]["public_id"]
-        replaced = run("correct", added, "发布前保留完整检查记录")[0]["new_id"]
+        old_text, new_text = "冒烟独立待纠偏标记 smokeOriginal", "冒烟独立待遗忘标记 smokeReplacement"
+        added = run("add", old_text, "--kind", "rule", "--cwd", str(w.project))[0]["public_id"]
+        run("compact", "--force")
+        assert all(old_text in path.read_text() for path in brief_paths)
+        replaced = run("correct", added, new_text)[0]["new_id"]
         assert replaced != added and run("show", added)[0]["status"] == "superseded"
+        assert not any(path.exists() for path in brief_paths)
+        run("compact", "--force")
+        assert all(new_text in path.read_text() and old_text not in path.read_text() for path in brief_paths)
         forgotten = run("forget", replaced)[0]
         assert forgotten["forgotten_versions"] == 2 and forgotten["rendered"]
+        assert not any(path.exists() for path in brief_paths)
+        assert w.query("SELECT project_id FROM briefs WHERE instr(brief_json,?) OR instr(brief_json,?)",
+                       (old_text, new_text)) == []
         assert run("show", replaced, expected=6)[0]["error"]["code"] == "E_NOT_FOUND"
         synced = run("sync")[0]
+        assert {"scan", "distill", "compact", "render"} <= synced.keys()
         assert synced["distill"]["facts_created"] == 0 and not synced["degraded"]
+        assert synced["compact"]["provider_calls"] == 0
+        assert synced["render"]["revision"] == synced["render"]["rendered_revision"]
+        assert old_text not in run("brief")[1].decode() and new_text not in run("brief")[1].decode()
         active = run("search", "发布", "--cwd", str(w.project))[0]
         assert "health_warning" not in active and [row["public_id"] for row in active["items"]] == [original]
         assert run("status")[0]["sync"]["state"] == "healthy"

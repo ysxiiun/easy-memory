@@ -7,6 +7,7 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Set
 from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
@@ -16,6 +17,7 @@ from .diagnostics import health_warning
 from .errors import EmemError
 from .facts import VALID, enabled_projects
 from .preprocess import cjk_bigrams, redact
+from .schema import schema_version
 from .util import DAY_MS, as_datetime, canonical_json, conservative_units, estimate_tokens, iso_time, normalize_text
 
 SEARCH_BYTES = 8000
@@ -59,14 +61,15 @@ def resolve_project(projects, *, key: str | None = None, cwd=None, required: boo
     return None
 
 
-def _explicit_cwd_project(con, cwd, visible_ids: set[int]) -> int:
+def _explicit_cwd_project(con, cwd, visible_ids: Set[int], *, required: bool = True) -> int | None:
     """
     以字面路径或真实目录身份确定最深登记层，仅在该层内按可见性判重。
 
     @param con 当前查询连接。
     @param cwd 用户显式指定的目录。
     @param visible_ids 已启用且未命中排除规则的项目 ID。
-    @return 最深层唯一可见的项目 ID。
+    @param required 未命中任何登记根时是否报错；不影响隐藏层的拒绝规则。
+    @return 最深层唯一可见的项目 ID，允许缺省且未命中时返回 None。
     @throws EmemError 路径无效、最深层没有可见项目或可见项目不唯一。
     """
     try:
@@ -93,6 +96,8 @@ def _explicit_cwd_project(con, cwd, visible_ids: set[int]) -> int:
             depth = identity_depths.get((info.st_dev, info.st_ino), 0)
         if depth:
             by_depth[depth].append(row["id"])
+    if not by_depth and not required:
+        return None
     visible = [pid for pid in by_depth.get(max(by_depth, default=0), ()) if pid in visible_ids]
     if not visible:
         raise EmemError("E_NOT_FOUND")
@@ -208,8 +213,8 @@ def rank_results(rows: dict, lexical: dict, exact: set, preferred: int | None, n
     for key, row in rows.items():
         quality = row["origin"] != "rule_only"
         fresh = 1 / (1 + max(0, now - row["occurred_at"]) / DAY_MS / 30)
-        score = 0.35 * lexical.get(key, 0) + 0.26 * (key in exact) + 0.12 * (row["project_id"] == preferred)
-        score += 0.21 * quality + 0.06 * fresh
+        score = 0.32 * lexical.get(key, 0) + 0.24 * (key in exact)
+        score += 0.10 * (row["project_id"] == preferred) + 0.20 * quality + 0.14 * fresh
         scores.append((-score, -row["occurred_at"], row["public_id"], row))
     return [r[-1] for r in sorted(scores)]
 
@@ -553,11 +558,18 @@ def show(con, config: Config, public_id: str, now: int, *, evidence_page: int = 
         FROM fact_evidence x JOIN source_events e ON e.id=x.event_id LEFT JOIN sessions s ON s.id=e.session_id
         LEFT JOIN projects p ON p.id=s.project_id WHERE x.fact_id=? ORDER BY e.id
         """, (row["id"],)).fetchall()
+    replacement = None
+    if schema_version(con) >= 2:
+        replacement = con.execute("""
+            SELECT f.public_id FROM fact_retirements r JOIN facts f ON f.id=r.replaced_by
+            WHERE r.old_id=? AND f.project_id=? AND f.status<>'deleted'
+            """, (row["id"], row["project_id"])).fetchone()
     time_fields = ("occurred_at", "valid_from", "valid_to", "expires_at", "recorded_at", "retired_at")
     result = {"public_id": public_id, "project": row["project_key"], "project_name": row["project_name"],
               "kind": row["kind"], "status": row["status"], "body": row["body"], "origin": row["origin"],
               "supersedes": versions[index - 1] if index else None,
               "superseded_by": versions[index + 1] if index + 1 < len(versions) else None,
+              "replaced_by": replacement[0] if replacement else None,
               "version_chain": [], "more_versions": False, "evidence_count": len(locators), "more_evidence": False,
               "evidence": [], **{name: iso_time(row[name], config.tz) for name in time_fields}}
     # 预留 expired 多出的一个字节，避免事实到期时改变同一快照的分页边界。

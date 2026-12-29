@@ -16,7 +16,6 @@ batch_size = 64
 
 [distill]
 provider = "rule_only"
-external_projects = []
 max_evidence = 12
 max_candidates = 12
 max_input_tokens = 12000
@@ -52,8 +51,6 @@ failure_threshold = 3
 cooldown_seconds = 21600
 
 [render]
-radar_days = 7
-radar_projects = 5
 project_items_per_section = 8
 
 [schedule]

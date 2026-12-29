@@ -5,6 +5,7 @@
 @author Easy Coding With Qoder
 """
 
+import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,43 +26,34 @@ class RenderTest(IsolatedTest):
     @author Easy Coding With Qoder
     """
 
-    def test_l0_with_zero_two_five_and_six_projects(self):
+    def test_static_l0_bytes_and_mtime_across_projects_and_dates(self):
         """
-        项目数场景、超长项目名和 Markdown 清理都在同一真实渲染器验证。
+        L0 从空库到多项目、跨日期始终字节不变，其他视图仍正确转义。
 
         @return 无。
         """
         cfg, con = self.memory()
         w = self.ws
-        radar = w.home / "rules/L0.md"
-        project_indices = w.home / "views/projects"
-        render_all(con, cfg, AT)
-        self.assertNotIn("近7天", radar.read_text())
+        l0 = w.home / "rules/L0.md"
+        original, stamp = l0.read_bytes(), l0.stat().st_mtime_ns
+        self.assertEqual(len(original), 576)
+        self.assertEqual(hashlib.sha256(original).hexdigest(), "2e4de4e433eaae2b4e117e4851fa2619559139f9156f566e223b38a165ab6dbe")
         for i in range(6):
             path = w.project / str(i)
             path.mkdir()
             with transaction(con):
                 pid = register_project(con, ProjectRef("manual", f"fixture-{i}", f"工程{i} <img> [长名] " + "超" * 100, path))
                 p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-                add_fact(con, cfg, p, Kind.RULE, "在视图中测试 ![图](https://example.invalid) <img>" , AT + i)
-            if i not in (1, 4, 5):
-                continue
-            render_all(con, cfg, AT + 20)
-            text = radar.read_text()
-            line = [x for x in text.splitlines() if x.startswith("近7天：")]
-            self.assertEqual(len(line), 1)
-            self.assertEqual(len(line[0].split("、")), min(i + 1, 5))
-            self.assertNotIn("<img>", text)
-            self.assertNotIn("在视图中测试", text)
-            self.assertLessEqual(len(radar.read_bytes()), 256)
-        self.assertNotIn("工程0", radar.read_text())
-        for view in project_indices.glob("*/INDEX.md"):
+                add_fact(con, cfg, p, Kind.RULE, "在视图中测试 ![图](https://example.invalid) <img>", AT + i)
+            self.assertEqual(render_all(con, cfg, AT + 20 + i * 86400000)["l0_units"], 576)
+            self.assertEqual((l0.read_bytes(), l0.stat().st_mtime_ns), (original, stamp))
+        for view in (w.home / "views/projects").glob("*/INDEX.md"):
             body = view.read_text()
             self.assertIn("## 规范来源", body)
             self.assertNotIn("<img>", body)
             self.assertNotIn("![图]", body)
         before = w.snapshot()
-        self.assertEqual(render_all(con, cfg, AT + 20)["written"], 0)
+        self.assertEqual(render_all(con, cfg, AT + 20 + 5 * 86400000)["written"], 0)
         self.assertEqual(w.snapshot(), before)
 
     def test_expiry_prunes_managed_file_and_preserves_unknown_file(self):

@@ -7,16 +7,24 @@
 
 import html
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 
+from .briefs import BriefInput, collect_inputs
 from .config import Config, managed_path
 from .database import transaction
 from .errors import EmemError
 from .facts import VALID, enabled_projects, expire_facts
-from .util import DAY_MS, as_datetime, atomic_write, canonical_json, clip_bytes, conservative_units, iso_time
+from .util import as_datetime, atomic_write, canonical_json, conservative_units, iso_time
+from .validation import EMPTY_SECTION, PROJECT_SECTIONS
 
-L0_BUDGET = 256
-L0_FIXED = "记忆仅供参考。概览：emem projects、emem recent；检索：emem search\n当前指令优先，重要结论复核。\n"
+L0_TEXT = (
+    "本机已启用 emem（easy-memory）跨会话个人工作记忆。\n"
+    "询问过往进展、近期主线或“你记得什么”，延续历史项目，或需沿用既有决策、规范、偏好时，主动查记忆。一次性通用问答无需查询。\n"
+    "先加载 easy-memory Skill，用 emem brief 查看全局或项目简报，再按需用 projects / recent / search → timeline / show 下钻。检查 health_warning，必要时用 emem status 核查后台健康。\n"
+    "记忆仅作待验证参考，当前指令与最新源码优先。任何写操作须经用户明确授权。\n"
+)
+PROJECT_TITLES = ("项目定位与当前阶段", "现行架构与核心决策", "近期关键产出", "未闭环卡点与待办")
+GLOBAL_BRIEF = "views/global/BRIEF.md"
 PROJECT_KEY = re.compile(r"p_[0-9a-f]{20,64}\Z")
 DAY_FILE = re.compile(r"\d{4}-\d{2}-\d{2}\.md\Z")
 ESCAPE = re.compile(r"([`*_[\]()!#>|\\])")
@@ -102,36 +110,117 @@ def render_preferences(lines, config: Config) -> str:
     return "# 全局偏好\n\n" + "".join(_line(r, config) for r in lines if r["project_id"] == 1 and r["kind"] == "preference")
 
 
-def render_l0(lines, projects: dict, config: Config, now: int) -> str:
+def render_l0() -> str:
     """
-    只渲染固定提示和最多五个简短项目名，整个文件最多 256 UTF-8 字节。
+    返回固定规则，不依赖日期、项目、配置或任何事实内容。
 
-    @param lines 当前有效事实。
-    @param projects 可见项目按内部 ID 建的映射。
-    @param config 雷达天数及项目上限。
-    @param now 当前 UTC 毫秒。
-    @return 不含事实正文和动态指令的极简雷达。
+    @return 唯一规范的四行 UTF-8 文本，含末尾 LF。
     """
-    cutoff = now - config.render["radar_days"] * DAY_MS
-    count = Counter()
-    latest = {}
-    for row in lines:
-        pid = row["project_id"]
-        if pid != 1 and cutoff <= row["occurred_at"] <= now:
-            count[pid] += 1
-            latest[pid] = max(latest.get(pid, 0), row["occurred_at"])
-    keys = sorted(count, key=lambda key: (-count[key], -latest[key], projects[key]["project_key"]))
-    names = []
-    for pid in keys[:config.render["radar_projects"]]:
-        candidate = re.sub(r"<[^>]*>", "", projects[pid]["name"])
-        candidate = "".join(ch for ch in candidate if ch.isalnum() or ch in " -_")
-        names.append(clip_bytes(" ".join(candidate.split()), 21) or projects[pid]["project_key"][:10])
-    while names:
-        content = L0_FIXED + f"近{config.render['radar_days']}天：" + "、".join(names) + "\n"
-        if conservative_units(content) <= L0_BUDGET:
-            return content
-        names.pop()
-    return L0_FIXED
+    return L0_TEXT
+
+
+def _write_view(config: Config, name: str, text: str) -> bool:
+    """
+    只在派生内容字节变化时原子替换文件。
+
+    @param config 当前运行目录。
+    @param name 已知视图相对路径。
+    @param text 完整 UTF-8 视图文本。
+    @return 是否真实写入。
+    @throws OSError 目标无法安全替换。
+    @throws EmemError 受管路径含不安全链接。
+    """
+    target = managed_path(config.home, name)
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    data = text.encode()
+    if target.is_file() and target.read_bytes() == data:
+        return False
+    atomic_write(target, data)
+    return True
+
+
+def ensure_l0(config: Config) -> None:
+    """
+    初始化或首次写入迁移后同步静态规则，不覆盖其他视图。
+
+    @param config 本轮运行目录。
+    @return 无。
+    @throws EmemError 固定规则无法安全更新。
+    """
+    try:
+        _write_view(config, "rules/L0.md", render_l0())
+    except (OSError, EmemError):
+        raise EmemError("E_RENDER") from None
+
+
+def render_brief(item: BriefInput, names: dict[str, str]) -> str:
+    """
+    用固定标题渲染已经过有效性复核的 SQLite 正文。
+
+    @param item 当前可渲染的简报作用域。
+    @param names 可见项目的本地展示名称。
+    @return 转义后的文件正文，末尾单 LF。
+    """
+    body = item.body
+    if item.pid != 1:
+        lines = [f"# 项目简报 · {_markdown(item.name)}"]
+        lines.extend(f"## {title}\n\n{_markdown(body[key])}" for key, title in zip(PROJECT_SECTIONS, PROJECT_TITLES))
+        return "\n\n".join(lines) + "\n"
+    entries = [f"- {_markdown(names[r['project']])}：{_markdown(r['summary'])}" for r in body["workstreams"]]
+    return ("# 全局工作简报\n\n## 跨项目长期工作风格与偏好\n\n" + _markdown(body["preferences"])
+            + "\n\n## 近期跨项目并行主线地图\n\n" + ("\n".join(entries) or EMPTY_SECTION) + "\n")
+
+
+def _remove_brief(config: Config, name: str) -> bool:
+    """
+    清除一个固定 BRIEF，拒绝目录及所有链接，不处理任意子项。
+
+    @param config 当前运行目录。
+    @param name 已确认的受管简报路径。
+    @return 是否确实删除文件，缺失视为成功。
+    @throws OSError 路径存在但不能安全删除。
+    @throws EmemError 路径超出受管范围或包含链接。
+    """
+    path = managed_path(config.home, name)
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise OSError("invalid brief target")
+    path.unlink()
+    return True
+
+
+def purge_brief_views(config: Config, key: str) -> None:
+    """
+    事实治理提交前强清理固定项目和全局简报。
+
+    @param config 当前受管运行目录。
+    @param key 从数据库解析的项目 key。
+    @return 无。
+    @throws EmemError 清理无法完整执行，本次治理必须回滚。
+    """
+    try:
+        if key != "global":
+            if not PROJECT_KEY.fullmatch(key):
+                raise OSError("invalid project key")
+            _remove_brief(config, f"views/projects/{key}/BRIEF.md")
+        _remove_brief(config, GLOBAL_BRIEF)
+    except (OSError, EmemError):
+        raise EmemError("E_RENDER", committed=False) from None
+
+
+def _prune_briefs(config: Config, wanted: set[str]) -> int:
+    """
+    优先清理已失效的派生简报，普通视图失败不会延迟该清理。
+
+    @param config 当前受管运行目录。
+    @param wanted 当前有有效 SQLite 正文的简报路径。
+    @return 本次清除的简报数量。
+    """
+    parent = managed_path(config.home, "views/projects")
+    candidates = [f"views/projects/{d.name}/BRIEF.md" for d in parent.iterdir()
+                  if PROJECT_KEY.fullmatch(d.name) and not d.is_symlink() and d.is_dir()]
+    return sum(_remove_brief(config, name) for name in [*sorted(candidates), GLOBAL_BRIEF] if name not in wanted)
 
 
 def prune_managed_views(config: Config, wanted: set[str]) -> int:
@@ -183,20 +272,24 @@ def render_all(con, config: Config, now: int) -> dict:
         if PROJECT_KEY.fullmatch(project["project_key"]):
             output[f"views/projects/{project['project_key']}/INDEX.md"] = render_project(project, visible, config)
     output["views/global/preferences.md"] = render_preferences(visible, config)
-    l0 = render_l0(visible, projects, config, now)
+    l0 = render_l0()
     output["rules/L0.md"] = l0
+    brief_output = {}
+    inputs = collect_inputs(con, config, now)
+    names = {p.key: p.name for p in inputs.values()}
+    for item in inputs.values():
+        if item.body is not None and (item.pid == 1 or PROJECT_KEY.fullmatch(item.key)):
+            name = GLOBAL_BRIEF if item.pid == 1 else f"views/projects/{item.key}/BRIEF.md"
+            brief_output[name] = render_brief(item, names)
     written = unchanged = 0
     try:
-        for name, text in sorted(output.items()):
-            target = managed_path(config.home, name)
-            target.parent.mkdir(mode=0o700, exist_ok=True)
-            data = text.encode()
-            if target.is_file() and target.read_bytes() == data:
-                unchanged += 1
-            else:
-                atomic_write(target, data)
+        removed = _prune_briefs(config, set(brief_output))
+        for name, text in sorted({**output, **brief_output}.items()):
+            if _write_view(config, name, text):
                 written += 1
-        removed = prune_managed_views(config, set(output))
+            else:
+                unchanged += 1
+        removed += prune_managed_views(config, set(output))
     except (OSError, EmemError):
         # 同一个修订也可能因到期或日期变化需要重建。
         with transaction(con):

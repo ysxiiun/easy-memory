@@ -71,8 +71,12 @@ class ConfigTest(IsolatedTest):
         @return 无。
         """
         w = self.ws
-        w.call("init")
+        self.assertEqual(w.call("init")[0]["schema_version"], 2)
         cfg = load_config(w.home)
+        self.assertEqual(cfg.distill["provider"], "rule_only")
+        self.assertEqual(cfg.deprecated_keys, ())
+        self.assertNotIn("external_projects", cfg.distill)
+        self.assertFalse({"radar_days", "radar_projects"} & cfg.render.keys())
         self.assertEqual((cfg.limits.max_evidence, cfg.limits.max_candidates), (12, 12))
         self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens), (12000, 2048))
         self.assertEqual(cfg.budget, {
@@ -83,6 +87,32 @@ class ConfigTest(IsolatedTest):
             "input_micro_cny_per_million_tokens": 0, "output_micro_cny_per_million_tokens": 0,
             "failure_threshold": 3, "cooldown_seconds": 21600,
         })
+
+    def test_deprecated_keys_are_ignored_without_rewriting_config(self):
+        """
+        历史键不参与范围及 L0 计算，诊断只返回键名，未知键仍严格拒绝。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        old_l0 = file_stamp(w.home / "rules/L0.md")
+        for value in ([], ["historical-project"], ["*"], {"unused": -1}):
+            cfg = w.configure(distill={"external_projects": value}, render={"radar_days": -3, "radar_projects": "unused"})
+            self.assertEqual(cfg.deprecated_keys, ("distill.external_projects", "render.radar_days", "render.radar_projects"))
+            before = file_stamp(w.home / "config.toml")
+            diagnostic, raw = w.call("doctor")
+            self.assertEqual(diagnostic["config"]["deprecated_keys"], list(cfg.deprecated_keys))
+            self.assertEqual(diagnostic["provider"]["external_scope"], "disabled")
+            self.assertNotIn("authorized_projects", diagnostic["provider"])
+            self.assertNotIn(b"historical-project", raw)
+            w.call("init")
+            w.call("render")
+            self.assertEqual(file_stamp(w.home / "config.toml"), before)
+            self.assertEqual(file_stamp(w.home / "rules/L0.md"), old_l0)
+        for content in ("distill = 7\n", "[render]\nunknown_option = 7\n", "external_projects = []\n"):
+            (w.home / "config.toml").write_text(content, encoding="utf-8")
+            self.assertEqual(w.call("brief", expected=2)[0]["error"]["code"], "E_CONFIG")
 
     def test_distill_accepts_twenty_candidates_but_not_twenty_one(self):
         """

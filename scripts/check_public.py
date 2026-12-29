@@ -64,7 +64,7 @@ def iter_public_files(root: Path):
                 if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                     blocked.add(path)
                     yield path, "UNSAFE_PATH"
-                elif (name in PRIVATE_DIRS or name in {"config.toml", "l0.md", "health.json", "writer.lock", ".ds_store"}
+                elif (name in PRIVATE_DIRS or name in {"config.toml", "l0.md", "brief.md", "health.json", "writer.lock", ".ds_store"}
                       or name.startswith(".emem-") or env_file or ARTIFACT.search(name)):
                     blocked.add(path)
                     yield path, "RUN_ARTIFACT"
@@ -142,7 +142,7 @@ def check_dependency_policy(path: Path, text: str):
                 yield 1, "PRODUCTION_DEPENDENCIES"
         else:
             distill = raw.get("distill", {})
-            if not isinstance(distill, dict) or distill.get("provider") != "rule_only" or distill.get("external_projects") != []:
+            if not isinstance(distill, dict) or distill.get("provider") != "rule_only" or "external_projects" in distill:
                 yield 1, "EXTERNAL_DEFAULT"
     if not path.is_relative_to("src/easy_memory") or path.suffix != ".py":
         return

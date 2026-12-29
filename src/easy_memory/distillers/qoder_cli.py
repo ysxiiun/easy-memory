@@ -16,15 +16,16 @@ from contextlib import suppress
 from pathlib import Path
 
 from ..errors import EmemError
-from ..models import EvidencePacket, Limits
+from ..models import CompactPacket, Limits
 from ..util import canonical_json
 from ..validation import load_strict_json, validate_usage
-from .base import SYSTEM_PROMPT, ProviderError, ProviderResponse
+from .base import Packet, ProviderError, ProviderResponse, system_prompt
 
 SUCCESS_REASONS = {None, "", "stop", "end_turn", "stop_sequence", "completed", "success", "complete"}
 
 
-def build_argv(executable: str, workspace: Path, settings: dict, limits: Limits) -> list[str]:
+def build_argv(executable: str, workspace: Path, settings: dict, limits: Limits,
+               packet: Packet | None = None) -> list[str]:
     """
     保持所有无头保护选项为独立 argv 项，不执行 shell 或传入证据文本。
 
@@ -32,9 +33,11 @@ def build_argv(executable: str, workspace: Path, settings: dict, limits: Limits)
     @param workspace 本次新建的空工作目录。
     @param settings 适配器设置。
     @param limits 输出上限。
+    @param packet 输入协议，仅用于选择固定系统指令。
     @return 用于 Popen 的参数列表。
     """
-    prompt = SYSTEM_PROMPT + ("\nOptional goal: " + settings["system_prompt"] if settings["system_prompt"] else "")
+    goal = settings["system_prompt"] if not isinstance(packet, CompactPacket) else ""
+    prompt = system_prompt(packet) + ("\nOptional goal: " + goal if goal else "")
     argv = [executable, "-p", "--no-session-persistence", "--tools", "", "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}', "--thinking", "disabled", "--max-output-tokens",
             str(limits.max_output_tokens), "--max-model-request-retries", "0", "--cwd", str(workspace),
@@ -125,44 +128,56 @@ def run_bounded(argv: list[str], cwd: Path, data: bytes, limits: Limits) -> byte
     return bytes(stdout)
 
 
-def parse_result(raw: bytes, model: str) -> ProviderResponse:
+def parse_result(raw: bytes, model: str, *, compact: bool = False) -> ProviderResponse:
     """
-    校验完整 JSON、单围栏或合法 JSON 行流，再校验 Qoder 最终信封。
+    校验 Qoder 最终信封；Stage 2 的信封内候选交给核心独立校验。
 
     @param raw 有界 stdout 字节。
     @param model 配置模型名，缺省则为空。
-    @return 候选 JSON 和可确认用量。
-    @throws ProviderError 编码、信封、截断或 JSON 结构失败。
+    @param compact 是否预期 Stage 2 的无围栏协议。
+    @return 原始候选和可确认用量。
+    @throws ProviderError 编码、信封、截断或裸候选结构失败。
     """
     try:
         text = raw.decode("utf-8").strip()
         try:
-            value = load_strict_json(text, fenced=True)
+            value = load_strict_json(text, fenced=not compact)
         except EmemError:
-            rows = [load_strict_json(line) for line in text.splitlines() if line.strip()]
-            if not rows or any(type(row) is not dict or type(row.get("type")) is not str for row in rows):
-                raise ProviderError("E_PROVIDER_RESPONSE")
+            rows = []
+            for line in text.split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    row = load_strict_json(line)
+                except EmemError:
+                    if compact and not rows:
+                        raise ProviderError("E_CANDIDATE_INVALID") from None
+                    raise
+                if (type(row) is not dict or type(row.get("type")) is not str
+                        or (compact and row.keys() & {"retirements", "brief"})):
+                    raise ProviderError("E_CANDIDATE_INVALID" if compact and not rows else "E_PROVIDER_RESPONSE")
+                rows.append(row)
             results = [row for row in rows if row["type"] == "result"]
             if len(results) != 1 or rows[-1] != results[0] or any(row["type"] == "error" for row in rows):
                 raise ProviderError("E_PROVIDER_RESPONSE")
             value = results[0]
-        if type(value) is not dict:
-            raise ProviderError("E_PROVIDER_RESPONSE")
-        if value.get("type") != "result":
-            if set(value) != {"facts"}:
-                raise ProviderError("E_PROVIDER_RESPONSE")
+        if type(value) is not dict or value.get("type") != "result":
+            expected = {"retirements", "brief"} if compact else {"facts"}
+            if type(value) is not dict or set(value) != expected:
+                raise ProviderError("E_CANDIDATE_INVALID" if compact else "E_PROVIDER_RESPONSE")
             return ProviderResponse(value, "qoder_cli", model)
+        usage = validate_usage(value.get("usage"), "input_tokens", "output_tokens")
         if (value.get("subtype") != "success" or value.get("is_error") is not False
                 or "error_code" in value or value.get("errors") or value.get("error") or value.get("truncated")
-                or any(value.get(key) not in SUCCESS_REASONS
+                or any(value.get(key) not in tuple(SUCCESS_REASONS)
                        for key in ("terminal_reason", "finish_reason", "stop_reason"))):
-            raise ProviderError("E_PROVIDER_ENVELOPE")
+            raise ProviderError("E_PROVIDER_ENVELOPE", usage=usage if compact else None)
         payload = value.get("result")
-        if isinstance(payload, str):
-            payload = load_strict_json(payload, fenced=True)
-        if not isinstance(payload, dict):
-            raise ProviderError("E_PROVIDER_RESPONSE")
-        usage = validate_usage(value.get("usage"), "input_tokens", "output_tokens")
+        if not compact:
+            if isinstance(payload, str):
+                payload = load_strict_json(payload, fenced=True)
+            if not isinstance(payload, dict):
+                raise ProviderError("E_PROVIDER_RESPONSE")
         return ProviderResponse(payload, "qoder_cli", model, usage, value.get("stop_reason"))
     except (UnicodeError, EmemError, TypeError):
         raise ProviderError("E_PROVIDER_RESPONSE") from None
@@ -204,7 +219,7 @@ class QoderCliDistiller:
             raise ProviderError("E_PROVIDER_EXECUTABLE", sent=False)
         return str(Path(path).resolve())
 
-    def request_units(self, packet: EvidencePacket, limits: Limits) -> int:
+    def request_units(self, packet: Packet, limits: Limits) -> int:
         """
         计量实际 stdin 和 system prompt 字节，不将证据正文放入 argv。
 
@@ -212,10 +227,10 @@ class QoderCliDistiller:
         @param limits 当前输出限额。
         @return 供应商输入的保守大小。
         """
-        argv = build_argv("qodercli", self.run_dir, self.settings, limits)
+        argv = build_argv("qodercli", self.run_dir, self.settings, limits, packet)
         return len(canonical_json(packet.payload()).encode()) + len(argv[argv.index("--system-prompt") + 1].encode())
 
-    def generate(self, packet: EvidencePacket, limits: Limits) -> ProviderResponse:
+    def generate(self, packet: Packet, limits: Limits) -> ProviderResponse:
         """
         执行一次有界无头调用，成功和失败均清理空工作目录。
 
@@ -229,8 +244,8 @@ class QoderCliDistiller:
         executable = self.executable()
         try:
             with tempfile.TemporaryDirectory(prefix="qoder-", dir=self.run_dir) as work:
-                args = build_argv(executable, Path(work), self.settings, limits)
+                args = build_argv(executable, Path(work), self.settings, limits, packet)
                 raw = run_bounded(args, Path(work), canonical_json(packet.payload()).encode(), limits)
         except OSError:
             raise ProviderError("E_PROVIDER_IO") from None
-        return parse_result(raw, self.model)
+        return parse_result(raw, self.model, compact=isinstance(packet, CompactPacket))

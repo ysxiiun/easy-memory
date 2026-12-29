@@ -40,7 +40,7 @@ class PrivacyTest(IsolatedTest):
         shutil.copyfile(ROOT / "scripts/check_public.py", root / "scripts/check_public.py")
         (root / ".gitignore").write_text("*.sqlite\n*.log\n.env\n", encoding="utf-8")
         (root / "pyproject.toml").write_text("[project]\ndependencies = []\n", encoding="utf-8")
-        (root / "src/easy_memory/defaults.toml").write_text('[distill]\nprovider = "rule_only"\nexternal_projects = []\n', encoding="utf-8")
+        (root / "src/easy_memory/defaults.toml").write_text('[distill]\nprovider = "rule_only"\n', encoding="utf-8")
         return root
 
     def check(self, root, *, user="fixture-account"):
@@ -67,6 +67,24 @@ class PrivacyTest(IsolatedTest):
         (root / "private.log").write_text(secrets.token_hex(24), encoding="utf-8")
         result = self.check(root)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "PUBLIC_CHECK_OK files=7\n", ""))
+
+    def test_rejects_brief_views_and_deprecated_default_independently(self):
+        """
+        即使规则供应商不变，也不能把已废弃配置或两级简报放入公开树。
+
+        @return 无。
+        """
+        root = self.repository()
+        (root / ".gitignore").write_text("*[Bb][Rr][Ii][Ee][Ff].md\n", encoding="utf-8")
+        for name in ("docs/BRIEF.md", "tests/brief.md"):
+            (root / name).write_text("测试正文", encoding="utf-8")
+        (root / "src/easy_memory/defaults.toml").write_text('[distill]\nprovider = "rule_only"\nexternal_projects = []\n', encoding="utf-8")
+        result = self.check(root)
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        self.assertEqual(set(result.stdout.splitlines()), {
+            "src/easy_memory/defaults.toml:1:EXTERNAL_DEFAULT",
+            "docs/BRIEF.md:1:RUN_ARTIFACT", "tests/brief.md:1:RUN_ARTIFACT",
+        })
 
     def test_rejects_ignored_and_untracked_leaks_without_echoing(self):
         """

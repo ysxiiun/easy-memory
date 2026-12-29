@@ -10,9 +10,14 @@ import math
 import re
 
 from .errors import EmemError
-from .models import CandidateFact, Evidence, EvidencePacket, Kind, Usage
-from .preprocess import extract_paths, sanitize_text
-from .util import conservative_units
+from .models import CandidateFact, CompactPacket, CompactResult, Evidence, EvidencePacket, Kind, Retirement, Usage
+from .preprocess import classify_sensitivity, extract_compact_paths, extract_paths, sanitize_text
+from .util import canonical_json, conservative_units
+
+PROJECT_SECTIONS = ("position", "architecture", "deliverables", "open_items")
+EMPTY_SECTION = "暂无可核实记录。"
+MARKUP_BLOCK = re.compile(r"(?m)^\s*(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|(?:={2,}|-{2,})\s*$)")
+MARKUP_LINK = re.compile(r"\[[^\[]*\]\(")
 
 MAX_FACT_BYTES = 800
 WRAPPER = re.compile(r"\A```(?:json)?[^\S\n]*\n(.*?)\n```\Z", re.DOTALL | re.IGNORECASE)
@@ -129,6 +134,105 @@ def validate_candidates(payload, packet: EvidencePacket, *, external: bool = Tru
                 raise EmemError("E_CANDIDATE_INVALID")
         ranked.append(CandidateFact(kind, approved.text, evidence))
     return tuple(ranked)
+
+
+def local_path(path: str) -> bool:
+    """
+    判断已提取引用是否暴露机器上的绝对位置或私有 Home。
+
+    @param path 已规范路径分隔符的引用。
+    @return 是否依赖本机绝对位置。
+    """
+    return path.startswith(("/", "~/")) or bool(re.match(r"^[A-Za-z]:/", path))
+
+
+def _compact_text(value, allowed_paths: set[str], max_bytes: int) -> str:
+    """
+    校验模型提供的纯文本，拒绝清洗会掩盖的绝对路径或敏感信号。
+
+    @param value 未信任的候选字段。
+    @param allowed_paths 本轮实际发送材料中的路径。
+    @param max_bytes 字段的 UTF-8 字节上限。
+    @return 供持久化的清洁纯文本。
+    @throws EmemError 非法编码、标题、内容或路径。
+    """
+    if type(value) is not str or not value.strip():
+        raise EmemError("E_CANDIDATE_INVALID")
+    try:
+        if conservative_units(value) > max_bytes or MARKUP_BLOCK.search(value) or MARKUP_LINK.search(value):
+            raise EmemError("E_CANDIDATE_INVALID")
+        clean = sanitize_text(value)
+        paths = extract_compact_paths(value) | extract_compact_paths(clean.text)
+        valid = (0 < conservative_units(clean.text) <= max_bytes and not clean.sensitive
+                 and not classify_sensitivity(value) and not MARKUP_BLOCK.search(clean.text)
+                 and not MARKUP_LINK.search(clean.text) and paths <= allowed_paths and not any(map(local_path, paths)))
+    except UnicodeError:
+        valid = False
+    if not valid:
+        raise EmemError("E_CANDIDATE_INVALID")
+    return clean.text
+
+
+def validate_compact_result(payload, packet: CompactPacket) -> CompactResult:
+    """
+    校验整批 Stage 2 候选，拒绝包外引用、冲突关系和不合格简报。
+
+    @param payload 未信任的模型 JSON 对象或单文档文本。
+    @param packet 本轮真正发送的完整事实和匿名项目输入。
+    @return 规范简报正文及用本地 ID 表示的淘汰关系。
+    @throws EmemError 任一字段或关系非法，整批拒绝。
+    """
+    if type(payload) is str:
+        payload = load_strict_json(payload)
+    if type(payload) is not dict or set(payload) != {"retirements", "brief"}:
+        raise EmemError("E_CANDIDATE_INVALID")
+    entries, body = payload["retirements"], payload["brief"]
+    if type(entries) is not list or len(entries) > packet.max_retirements or type(body) is not dict:
+        raise EmemError("E_CANDIDATE_INVALID")
+    allowed_paths = set().union(*(extract_compact_paths(f.text) for f in packet.facts),
+                                *(extract_compact_paths(text) for p in packet.projects for _, text in p.sections))
+    aliases = {f.alias: f for f in packet.facts}
+    olds, targets, relations = set(), set(), []
+    for row in entries:
+        if type(row) is not dict or set(row) - {"old_id", "replaced_by", "reason"} or not {"old_id", "replaced_by"} <= row.keys():
+            raise EmemError("E_CANDIDATE_INVALID")
+        a, b = row["old_id"], row["replaced_by"]
+        if type(a) is not str or type(b) is not str or a not in aliases or b not in aliases or a in olds:
+            raise EmemError("E_CANDIDATE_INVALID")
+        old, new = aliases[a], aliases[b]
+        if old.project_id != new.project_id or old.kind != new.kind or old.origin == "manual" or old.order >= new.order:
+            raise EmemError("E_CANDIDATE_INVALID")
+        if "reason" in row:
+            _compact_text(row["reason"], allowed_paths, 160)
+        olds.add(a)
+        targets.add(b)
+        relations.append(Retirement(old.id, new.id))
+    if olds & targets:
+        raise EmemError("E_CANDIDATE_INVALID")
+
+    limit = packet.max_brief_bytes
+    omitted = False
+    if packet.scope == "project":
+        if set(body) != set(PROJECT_SECTIONS):
+            raise EmemError("E_CANDIDATE_INVALID")
+        brief = {key: _compact_text(body[key], allowed_paths, limit) for key in PROJECT_SECTIONS}
+    else:
+        if set(body) != {"preferences", "workstreams"} or type(body["workstreams"]) is not list:
+            raise EmemError("E_CANDIDATE_INVALID")
+        projects, seen, work = {p.key for p in packet.projects}, set(), []
+        for row in body["workstreams"]:
+            if (type(row) is not dict or set(row) != {"project", "summary"} or type(row["project"]) is not str
+                    or row["project"] not in projects or row["project"] in seen):
+                raise EmemError("E_CANDIDATE_INVALID")
+            seen.add(row["project"])
+            work.append({"project": row["project"], "summary": _compact_text(row["summary"], allowed_paths, 480)})
+        if projects and not work:
+            raise EmemError("E_CANDIDATE_INVALID")
+        brief = {"preferences": _compact_text(body["preferences"], allowed_paths, limit), "workstreams": work}
+        omitted = seen != projects
+    if max(conservative_units(canonical_json(body)), conservative_units(canonical_json(brief))) > limit:
+        raise EmemError("E_CANDIDATE_INVALID")
+    return CompactResult(canonical_json(brief), tuple(relations), omitted)
 
 
 def validate_usage(raw, in_key: str, out_key: str) -> Usage | None:

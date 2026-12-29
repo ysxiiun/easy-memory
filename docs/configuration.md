@@ -5,22 +5,23 @@
 ## 来源、作用域与时间
 
 - `source.adapter = "t3_sqlite"` 是本期唯一内置来源。默认库路径 `~/.t3/userdata/statev2.sqlite`，默认本机根为 `~`。设置 `source.local_roots` 以只允许选定的本机目录；无法确认根目录、路径越界或远端导入的会话不会进入采集。
-- `source.ignore_projects` 可用 `id:`、`name:` 精确匹配或 `path:` 匹配路径 glob。裸值用于匹配精确 ID 或名称。黑名单项目不外发，也不再参与默认查询；已有派生视图在下次 `render` 或 `sync` 时更新。
+- `source.ignore_projects` 中，`id:` 精确匹配来源 ID，`path:` 匹配本机路径或路径 glob。`name:` 与裸值按名称匹配时，也会折叠多余空白、将换行转为空格，并按最多 256 个 UTF-8 字节的展示名规范化后比较；裸值还可精确匹配 ID。这是防止隐私漏拦的保守规则：若要区分只差空白数量或具有相同超长前缀的项目，请使用 `id:` 或 `path:`。保存配置后，无需重扫即可阻止项目查询及外发，引用它的旧全局简报也不再返回。受管文件在下次 `render` 或 `sync` 时清理；通过 `brief` 查询当前有效正文，不直接读取旧文件。
 - 稳定观察默认至少两次；`idle_seconds=1200`、`overlap_seconds=7200`、`reconcile_seconds=86400`。`schedule.interval_seconds=300` 是 LaunchAgent 同步周期，也是超时计算的基准。调整后如需让已启用的 LaunchAgent 使用新周期，须重新生成并由用户手动重新装载。
 - `general.timezone` 可设 `"local"` 或可用的 IANA 时区，例如 `"UTC"`；查询用 ISO 8601 带时区、当地 `YYYY-MM-DD` 或 `--since 7d`，预算按此时区的自然日及自然月计量。
 
 ## 蒸馏器与外发
 
-默认 `distill.provider = "rule_only"` 且 `external_projects = []`；无模型、无网络、无需 Qoder 或 API key。外部蒸馏需要用户明确允许数据发给对应供应商，配置非空白名单（项目 key 或来源项目 ID），并仅在来源安全、事实证据已脱敏且额度充足时发送。敏感会话留在本地。把项目从白名单移除或切回 `rule_only` 可停止外发。
+默认 `distill.provider = "rule_only"`，无模型、无网络、无需 Qoder 或 API key。显式选择外部供应商后，外发范围是所有仍满足本机来源、黑名单、证据安全和预算检查的项目，包含以后新增的合格项目；并不是把整个运行库发给供应商。敏感会话留在本地。用 `source.ignore_projects` 排除项目，或切回 `rule_only` 停止全部外发。`doctor.provider.external_scope` 显示 `disabled` 或 `all_eligible_local`。启用外部模式前，请确认用户授权的供应商与数据范围。
 
 `qoder_cli` 使用绑定的可执行文件和可选模型。后台 PATH 不同，启用时优先配置绝对可执行路径。默认 `setting_sources = []`；保持空工具、严格空 MCP、禁思考、禁会话持久化及禁自动重试。选择该模式前应确认 Qoder 身份、模型计费和其宿主隐私策略；无头选项不是第三方程序的系统隔离保证。
 
-`openai_compatible` 示例（保留域名不可用于实际请求，只有在用户明确授权后才填写实际端点和项目）：
+旧运行目录的 `distill.external_projects` 和 `render.radar_days`、`render.radar_projects` 已废弃，旧值不限制外发或改变 L0；`doctor.config.deprecated_keys` 只列键名，程序不会改写 TOML。升级前如不希望扩大已启用的外发范围，先改回 `rule_only`，或在明确授权范围后设置排除规则。
+
+`openai_compatible` 示例（保留域名不可用于实际请求，只有在用户明确授权后才填写实际端点）：
 
 ```toml
 [distill]
 provider = "openai_compatible"
-external_projects = ["fixture-project"]
 
 [distill.openai_compatible]
 base_url = "https://example.invalid/v1"
@@ -42,12 +43,12 @@ output_limit_field = "max_tokens"
 
 `[budget]` 中各项日/月限额可独立设为 `0`，表示不设该项硬上限、仍记账；`emem --json budget` 中对应的 `remaining` 为 `null`。默认只启用调用次数上限防止外部蒸馏跑飞，`daily_calls` 和 `monthly_calls` 均可单独设为 `0`。已有 `config.toml` 的显式配置继续生效，不会被自动改写。
 
-单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 可配置为 1–20，每条事实正文最多 800 个 UTF-8 字节。候选数和正文长度是上界，不要求填满。外发前在本机剥离代码块、长日志与凭证等内容；提示词要求以自包含的中文写清模块、背景、结论和适用边界，保留证据中的代码标识及路径，输出严格 JSON 且只引用本包证据 ID。
+Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 可配置为 1–20，每条事实正文最多 800 个 UTF-8 字节。Stage 2 整理不受这两个条数约束，只按完整请求字节装入安全事实和项目投影，不发送真实项目名或来源定位。两阶段均会重新检查敏感内容与来源。`compact --dry-run` 只按本地快照估算，不重读来源、不预占也不发请求，实际结果可因来源变化而不同。
 
 外部调用默认 `max_input_tokens = 12000`、`max_output_tokens = 2048`，仍受响应字节和超时限制。调用前以清洗后完整请求的 UTF-8 字节作为保守输入估算，按输出上限预占。启用的日、月限额按已结算实际用量与在途或未知计费的预占计算余额；若本次预占超过任一剩余额度，则以 `budget_exhausted` 降级为本地规则。
 
-供应商能确认的用量按实际值结算；实际 token 高于预占时仍全量入账，`overrun_calls` 仅作观测，不会单独阻断后续调用或触发熔断。无法确认是否计费时保留预占，不自动补发。真实账单以供应商为准。
+两个阶段共用日/月额度和同供应商、同模型的熔断记录。供应商能确认的用量按实际值结算，即使返回后发现来源或授权变化，也保留账目、不提交过期正文。实际 token 高于预占时全量入账，`overrun_calls` 仅作观测。中断遗留的整理预占会转为未知计费；同作用域、同实发输入不自动补发，`--force` 也不能绕过。真实账单以供应商为准。
 
 需要金额硬限制时，填写 `daily_cost_micro_cny` 或 `monthly_cost_micro_cny`，且必须配置正数 `input_micro_cny_per_million_tokens`、`output_micro_cny_per_million_tokens`。`1 CNY = 1,000,000 微元`；价格字段单位是每百万 token 的微元，计量会向上取整。价格不足时不会发请求。
 
-同一供应商及模型只有连续出现 `E_PROVIDER_*` 调用故障才触发持久熔断，默认三次、六小时。供应商正常回包但候选校验失败时，`E_CANDIDATE_INVALID` 仍记录在用量账本和 `status.fallback_reasons`，但不计入连续故障，也不触发熔断。`emem budget` 可看已用、预占、未知计费与剩余量，`emem status` 显示熔断截止和降级原因；`emem doctor` 检查已选择的供应商，不发试探请求。安全降级并成功处理规则事实时 CLI 仍退出 `0`，应查看 `fallback` 和 `reasons`，不能把退出码当作外部蒸馏已成功。
+同一供应商及模型连续三次 `E_PROVIDER_*` 调用故障会触发六小时持久熔断。`E_CANDIDATE_INVALID` 仍记账，但会打断连续故障，不触发熔断。`emem budget` 显示实际用量、预占、未知计费和余额；`emem status` 显示熔断及降级原因，`brief` 还会显示当前正文的 `mode` 与 `fallback_reason`。`emem doctor` 只检查静态条件，不发试探请求。安全降级成功时 CLI 仍退出 `0`，查看 `fallback` 和 `reasons` 可区分本地降级与外部成功。

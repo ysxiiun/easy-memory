@@ -27,7 +27,7 @@ from tests.support import AT, IsolatedTest
 class OpenAICompatibleTest(IsolatedTest):
 
     """
-    不访问远端、测试请求体、认证、代理拒绝和预算前的项目授权。
+    不访问远端、测试请求体、认证、代理拒绝和项目外发资格。
 
     @since 2026-12-28
     @author Easy Coding With Qoder
@@ -105,9 +105,9 @@ class OpenAICompatibleTest(IsolatedTest):
                     api.generate(packet, cfg.limits)
                 self.assertEqual(timed.exception.code, "E_PROVIDER_TIMEOUT")
 
-    def test_external_projects_gate_and_extra_body_admission(self):
+    def test_eligible_new_project_and_extra_body_admission(self):
         """
-        切换供应商不等于外发授权，阻止覆盖请求控制字段和认证数据。
+        旧配置不限制合格的新项目，仍阻止覆盖请求控制字段和认证数据。
 
         @return 无。
         """
@@ -119,19 +119,23 @@ class OpenAICompatibleTest(IsolatedTest):
             with self.assertRaises(ProviderError):
                 build_endpoint(url)
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "openai_compatible": self.settings(server, api_key_env="")})
+            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["historical-project"],
+                                           "openai_compatible": self.settings(server, api_key_env="")})
             self.source().thread()
             scan(con, cfg, AT + 1_300_000)
             scan(con, cfg, AT + 1_300_001)
             preview = distill(con, cfg, AT + 1_300_002, dry_run=True)
-            self.assertEqual(preview["estimated_provider_calls"], 0)
-            self.assertEqual(distill(con, cfg, AT + 1_300_003)["reasons"], {"project_not_authorized": 1})
+            self.assertEqual(preview["estimated_provider_calls"], 1)
             self.assertEqual(server.requests, [])
-            self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+            result = distill(con, cfg, AT + 1_300_003, clock=lambda: AT + 1_300_003)
+            self.assertEqual((result["provider_calls"], result["reasons"]), (1, {}))
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(self.ws.query("SELECT state,compact_project_id FROM usage_ledger"), [("settled", None)])
+            self.assertEqual(w.call("doctor")[0]["provider"]["external_scope"], "all_eligible_local")
 
     def test_sync_expected_fallbacks_keep_health_and_audit_reasons(self):
         """
-        本地隐私与项目策略以及单次非法候选不报警，仍保留降级原因与计费记录。
+        敏感证据与单次非法候选不报警，仍保留真实降级原因与计费记录。
 
         @return 无。
         """
@@ -140,18 +144,17 @@ class OpenAICompatibleTest(IsolatedTest):
         source = self.source()
         at = time.time_ns() // 1_000_000 - 1_500_000
         secret = secrets.token_hex(17)
-        cases = (("project_not_authorized", [], "发布必须校验白名单记录。", 0),
-                 ("sensitive_evidence", ["fixture-project"], f"发布必须校验敏感记录。\napi_key={secret}", 0),
-                 ("E_CANDIDATE_INVALID", ["fixture-project"], "发布必须校验原始记录。", 1))
+        cases = (("sensitive_evidence", f"发布必须校验敏感记录。\napi_key={secret}", 0),
+                 ("E_CANDIDATE_INVALID", "发布必须校验原始记录。", 1))
         with HTTPStub() as server:
             response = json.loads(SUCCESS)
             response["choices"][0]["message"]["content"] = '{"facts":[{"kind":"rule","text":"无依据","evidence_ids":["e99"]}]}'
             server.body = json.dumps(response).encode()
             expected_reasons = {}
-            for i, (reason, projects, text, calls) in enumerate(cases):
+            for i, (reason, text, calls) in enumerate(cases):
                 with self.subTest(reason=reason):
                     source.thread(f"protected-{i}", text=text, at=at + i)
-                    w.configure(distill={"provider": "openai_compatible", "external_projects": projects,
+                    w.configure(distill={"provider": "openai_compatible",
                                          "openai_compatible": self.settings(server, api_key_env="")})
                     w.call("scan")
                     sync = w.call("sync")[0]
@@ -182,7 +185,7 @@ class OpenAICompatibleTest(IsolatedTest):
         source = self.source()
         at = time.time_ns() // 1_000_000 - 1_500_000
         with HTTPStub() as server:
-            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            w.configure(distill={"provider": "openai_compatible",
                                  "openai_compatible": self.settings(server, api_key_env="")})
             cases = ((False, SUCCESS, len(SUCCESS) + 8), (True, b"8\r\nab", None))
             for i, (chunked, body, length) in enumerate(cases, 1):
@@ -213,7 +216,7 @@ class OpenAICompatibleTest(IsolatedTest):
             paths = ("src／[id].tsx", "src/core.py(bak).txt", "`src/core.py copy.py`", "`src/core.py,old`",
                      "src/core.py,old", "src/core.py:old", '"src/core.py".bak', "'src/core.py'.tmp", "`src/core.py`.bak")
             cfg, con = self.memory(distill={
-                "provider": "openai_compatible", "external_projects": ["fixture-project"],
+                "provider": "openai_compatible",
                 "openai_compatible": self.settings(server, api_key_env=""),
             })
             source = self.source()
@@ -254,7 +257,7 @@ class OpenAICompatibleTest(IsolatedTest):
              "用 Codex（gpt-6.3-astra / high）按 ~/Documents/dev-spec/文档.md 核对实付/实收"),
         )
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": self.settings(server, api_key_env="")})
             source = self.source()
             for i, (evidence, candidate) in enumerate(cases):
@@ -284,7 +287,7 @@ class OpenAICompatibleTest(IsolatedTest):
         @return 无。
         """
         with HTTPStub() as server:
-            cfg, con = self.memory(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
                                            "openai_compatible": self.settings(server, api_key_env="")})
             fixture = self.source()
             thread = "large-clean-packet"
@@ -347,7 +350,7 @@ class OpenAICompatibleTest(IsolatedTest):
         alias.symlink_to(w.project, target_is_directory=True)
         prefix.symlink_to(w.project.parent, target_is_directory=True)
         with HTTPStub() as server:
-            distill_settings = {"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            distill_settings = {"provider": "openai_compatible",
                                 "openai_compatible": self.settings(server, api_key_env="")}
             allowed = w.configure(distill=distill_settings)
             self.assertEqual(distill(con, allowed, now + 6, dry_run=True)["estimated_provider_calls"], 1)
@@ -390,7 +393,7 @@ class OpenAICompatibleTest(IsolatedTest):
         scan(con, cfg, now)
         self.assertEqual(scan(con, cfg, now + 1)["queued"], 1)
         with HTTPStub() as server:
-            distill_settings = {"provider": "openai_compatible", "external_projects": ["case-fixture"],
+            distill_settings = {"provider": "openai_compatible",
                                 "openai_compatible": self.settings(server, api_key_env="")}
             cases = ((canonical, True), (w.project, True),
                      (w.project / "NESTED-?PP", insensitive), (alias / "NESTED-?PP", insensitive))

@@ -16,7 +16,7 @@ from easy_memory.facts import add_fact, correct_fact, register_project
 from easy_memory.models import Kind, ProjectRef
 from easy_memory.scan import scan
 from easy_memory.search import recent, search, timeline
-from easy_memory.util import canonical_json, now_ms
+from easy_memory.util import DAY_MS, canonical_json, now_ms
 from tests.fixtures.http_stub import HTTPStub, SUCCESS
 from tests.support import AT, IsolatedTest
 
@@ -60,6 +60,24 @@ class SearchTest(IsolatedTest):
         self.assertEqual(missing.exception.code, "E_NOT_FOUND")
         excluded = self.ws.configure(source={"ignore_projects": ["id:fixture"]})
         self.assertEqual([r["public_id"] for r in search(con, excluded, "发布", AT + 10)["items"]], [other])
+
+    def test_freshness_breaks_near_matches_without_overpowering_strong_literals(self):
+        """
+        用真实短词位置及 90 天跨度区分新旧权重，同时保留强命中的优先级。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        project = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        at = AT + 90 * DAY_MS
+        with transaction(con):
+            strongest = add_fact(con, cfg, project, Kind.RULE, "核验旧流程", AT)["public_id"]
+            old = add_fact(con, cfg, project, Kind.RULE, "复核旧流程", AT)["public_id"]
+            filler = add_fact(con, cfg, project, Kind.RULE, "持续核验", AT)["public_id"]
+            new = add_fact(con, cfg, project, Kind.RULE, "现流程核验", at)["public_id"]
+        self.assertEqual(con.execute("SELECT instr(body,'核') FROM facts ORDER BY id").fetchall()[3][0], 4)
+        result = search(con, cfg, "核", at, project="global", limit=4)
+        self.assertEqual([row["public_id"] for row in result["items"]], [strongest, new, old, filler])
 
     def test_mixed_query_requires_english_and_symbols_literally(self):
         """
@@ -324,7 +342,7 @@ class SearchTest(IsolatedTest):
             manual = add_fact(con, cfg, project, Kind.DECISION,
                               "架构采用事件流记录写入，读模型只通过独立订阅更新，不共享可变状态。", AT)["public_id"]
         with HTTPStub() as server:
-            cfg = self.ws.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            cfg = self.ws.configure(distill={"provider": "openai_compatible",
                                              "openai_compatible": {"model": "fixture", "base_url": server.base}})
             candidate = "架构确定由主库写入事件并异步驱动读侧，避免同步双写。"
             fixture.thread("distilled", at=AT + 3, text=candidate)

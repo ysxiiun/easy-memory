@@ -32,19 +32,19 @@ class CliTest(IsolatedTest):
 
     def test_help_validation_and_uninitialized_commands_never_create_home(self):
         """
-        枚举 17 个实际命令帮助并检查未初始化、错误参数和 stderr。
+        枚举 19 个实际命令帮助并检查未初始化、错误参数和 stderr。
 
         @return 无。
         """
         w = self.ws
-        commands = ("init", "scan", "distill", "render", "sync", "projects", "recent", "search", "timeline", "show",
-                    "add", "correct", "forget", "status", "budget", "doctor", "install-launchd")
+        commands = ("init", "scan", "distill", "compact", "render", "sync", "brief", "projects", "recent", "search",
+                    "timeline", "show", "add", "correct", "forget", "status", "budget", "doctor", "install-launchd")
         help_out = w.call("--help", as_json=False)[1].decode()
         self.assertIn("{" + ",".join(commands) + "}", help_out)
         for command in commands:
             self.assertIn("usage: emem", w.call(command, "--help", as_json=False)[1].decode())
-        self.assertIn(b"emem 0.1.0", w.call("--version", as_json=False)[1])
-        for command in ("projects", "recent", "status", "doctor", "budget", "render", "install-launchd"):
+        self.assertIn(b"emem 0.3.0", w.call("--version", as_json=False)[1])
+        for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "render", "install-launchd"):
             self.assertEqual(w.call(command, expected=3)[0]["error"]["code"], "E_NOT_INITIALIZED")
         sentinel = secrets.token_hex(14)
         for args in (("search", "发布", "-k", "21"), ("sync", "--limit", "0"), ("distill", "--limit", "1001"),
@@ -52,6 +52,9 @@ class CliTest(IsolatedTest):
                      ("timeline", "f_fixture", "--around", "-1"), ("show", "f_fixture", "--evidence-page", "0"),
                      ("search", "发布", "--project", "global", "--cwd", str(w.project)),
                      ("recent", "--project", "global", "--cwd", str(w.project)),
+                     ("brief", "--global", "--project", "global"),
+                     ("compact", "--global", "--cwd", str(w.project)),
+                     ("brief", "--force"), ("brief", "--dry-run"),
                      ("add", "测试", "--global", "--project", "p_fixture"), ("not-a-command-" + sentinel,)):
             result, raw = w.call(*args, expected=2)
             self.assertEqual(result["error"]["code"], "E_USAGE")
@@ -266,6 +269,7 @@ class CliTest(IsolatedTest):
         self.assertEqual(failed["error"]["code"], "E_SOURCE_UNAVAILABLE")
         self.assertEqual(failed["scan"]["deferred"], 1)
         self.assertEqual(failed["distill"]["selected"], 0)
+        self.assertEqual(failed["compact"]["provider_calls"], 0)
         self.assertIn("rendered_revision", failed["render"])
         self.assertTrue(failed["degraded"])
         self.assertEqual(w.call("status")[0]["sync"]["error"], "E_SOURCE_UNAVAILABLE")
@@ -296,6 +300,32 @@ class CliTest(IsolatedTest):
         self.assertNotIn("health_warning", w.call("search", "发布")[0])
         self.assertFalse(w.call("status")[0]["views"]["pending"])
 
+    def test_sync_source_failure_blocks_stage_two_external_but_keeps_local_progress(self):
+        """
+        所有输入本机有效但源库不可读，首个硬错误保留，Stage 2 只用本地规则。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        with HTTPStub() as server:
+            w.configure(distill={"provider": "openai_compatible",
+                                 "openai_compatible": {"model": "fixture", "base_url": server.base}})
+            for i in range(5):
+                w.call("add", f"本地规则第 {i} 条", "--kind", "rule", "--cwd", str(w.project))
+            failed = w.call("sync", expected=4)[0]
+            self.assertEqual(failed["error"]["code"], "E_SOURCE_UNAVAILABLE")
+            self.assertEqual(failed["scan"]["deferred"], 1)
+            self.assertEqual(failed["distill"]["provider_calls"], 0)
+            self.assertEqual((failed["compact"]["refreshed"], failed["compact"]["provider_calls"]), (2, 0))
+            self.assertEqual(failed["compact"]["reasons"], {"snapshot_changed": 2})
+            self.assertEqual(failed["render"]["revision"], failed["render"]["rendered_revision"])
+            self.assertEqual(w.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+            self.assertEqual(server.requests, [])
+            self.assertEqual(w.call("status")[0]["sync"]["error"], "E_SOURCE_UNAVAILABLE")
+            brief = w.call("brief", "--cwd", str(w.project))[0]
+            self.assertEqual((brief["mode"], brief["health_warning"]["code"]), ("fallback", "degraded"))
+
     def test_previews_and_doctor_are_read_only_with_provider_selected(self):
         """
         独立比较状态和文件，确保预演与诊断无请求、账本或心跳副作用。
@@ -308,7 +338,7 @@ class CliTest(IsolatedTest):
         at = now_ms() - 1_500_000
         fixture.thread(at=at)
         with HTTPStub() as server:
-            w.configure(distill={"provider": "openai_compatible", "external_projects": ["fixture-project"],
+            w.configure(distill={"provider": "openai_compatible",
                                  "openai_compatible": {"model": "fixture", "base_url": server.base}}, budget={"daily_calls": 1})
             w.call("scan")
             self.assertEqual(w.call("scan")[0]["queued"], 1)

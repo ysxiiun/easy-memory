@@ -17,8 +17,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import EmemError
 from .models import Limits
+from .preprocess import sanitize_text
+from .util import clip_bytes
 
 PROVIDERS = {"rule_only", "qoder_cli", "openai_compatible"}
+DEPRECATED_KEYS = {"distill": frozenset({"external_projects"}), "render": frozenset({"radar_days", "radar_projects"})}
 DIRS = ("db", "views/daily", "views/projects", "views/global", "rules", "logs", "run")
 RESERVED_BODY_KEYS = {"model", "messages", "stream", "tools", "tool_choice", "functions", "function_call",
                       "n", "max_tokens", "max_completion_tokens", "max_output_tokens", "headers",
@@ -50,6 +53,8 @@ class Config:
     schedule: dict
 
     tz: ZoneInfo | None
+
+    deprecated_keys: tuple[str, ...] = ()
 
     @property
     def db(self) -> Path:
@@ -172,9 +177,16 @@ def validate_config(home: Path, raw: dict) -> Config:
     @return 完整配置及展示时区。
     @throws EmemError 任何非法配置。
     """
+    raw = raw.copy()
+    deprecated = []
+    for section, keys in DEPRECATED_KEYS.items():
+        if type(raw.get(section)) is dict:
+            table = raw[section]
+            deprecated.extend(f"{section}.{key}" for key in keys & table.keys())
+            raw[section] = {key: value for key, value in table.items() if key not in keys}
+
     values = _merge(tomllib.loads(template().decode()), raw)
-    source, distill = values["source"], values["distill"]
-    budget, render = values["budget"], values["render"]
+    source, distill, budget = values["source"], values["distill"], values["budget"]
     for table_name in ("source", "distill", "budget", "render", "schedule"):
         for key, value in values[table_name].items():
             if type(value) is not int:
@@ -205,8 +217,6 @@ def validate_config(home: Path, raw: dict) -> Config:
     if openai["output_limit_field"] not in {"max_tokens", "max_completion_tokens"}:
         raise EmemError("E_CONFIG", field="distill.openai_compatible.output_limit_field")
     validate_extra_body(openai["extra_body"])
-    if not 3 <= render["radar_projects"] <= 5 or render["radar_days"] > 365:
-        raise EmemError("E_CONFIG", section="render")
     if budget["failure_threshold"] > 100:
         raise EmemError("E_CONFIG", field="budget.failure_threshold")
     if values["general"]["log_level"] not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
@@ -216,7 +226,7 @@ def validate_config(home: Path, raw: dict) -> Config:
         tz = None if timezone == "local" else ZoneInfo(timezone)
     except (ZoneInfoNotFoundError, ValueError):
         raise EmemError("E_CONFIG", field="general.timezone") from None
-    return Config(home, **values, tz=tz)
+    return Config(home, **values, tz=tz, deprecated_keys=tuple(sorted(deprecated)))
 
 
 def load_config(home: Path) -> Config:
@@ -296,9 +306,19 @@ def _case_insensitive(prefix: Path, target: Path) -> bool:
     return False
 
 
+def normalize_project_name(name: str) -> str:
+    """
+    按持久展示名的规则清洗和裁剪项目名，不为缺失名称填充占位值。
+
+    @param name 来源原名或已登记的项目名称。
+    @return 最多 256 个 UTF-8 字节的单行名称，可以为空。
+    """
+    return clip_bytes(sanitize_text(name).text.replace("\n", " "), 256)
+
+
 def project_ignored(patterns: list[str], external_id: str, name: str, root: Path | str | None) -> bool:
     """
-    匹配明确的 ID、名称或本机目录身份；glob 后缀遵循固定前缀所在卷的大小写语义。
+    匹配精确 ID、原名与等价展示名或本机目录身份；路径 glob 遵循所在卷的大小写语义。
 
     @param patterns 已验证的忽略规则。
     @param external_id 来源项目 ID。
@@ -306,12 +326,20 @@ def project_ignored(patterns: list[str], external_id: str, name: str, root: Path
     @param root 已解析的路径；未确认的根可以为空。
     @return 是否应排除该项目。
     """
+    names = None
     for pattern in patterns:
         mode, sep, value = pattern.partition(":")
-        if not sep and pattern in {external_id, name}:
+        if (value if sep else pattern) == external_id and (not sep or mode == "id"):
             return True
-        if (mode == "id" and value == external_id) or (mode == "name" and value == name):
-            return True
+        if not sep or mode == "name":
+            label = value if sep else pattern
+            if label == name:
+                return True
+            if names is None:
+                names = {name, normalize_project_name(name)} - {""}
+            if names.intersection((label, normalize_project_name(label))):
+                return True
+            continue
         if mode != "path" or root is None:
             continue
         try:

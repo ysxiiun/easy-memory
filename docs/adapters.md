@@ -14,13 +14,15 @@
 
 ## `Distiller`
 
-[协议](../src/easy_memory/distillers/base.py) 的 `generate(packet, limits)` 接收 `EvidencePacket` 和有界 `Limits`，返回未受信的 `ProviderResponse` 及可确认用量。失败用 `ProviderError` 的稳定码及 `sent` 标记表达，禁止把原始响应或认证信息带入错误。不得获得原始会话数据库、来源定位、本机路径或写库权限。
+[协议](../src/easy_memory/distillers/base.py) 的 `generate(packet, limits)` 接收 Stage 1 的 `EvidencePacket` 或 Stage 2 的 `CompactPacket`，以及有界 `Limits`，返回不可信的 `ProviderResponse` 及可确认用量。失败由 `ProviderError` 给出稳定错误码、`sent` 标记和仍可确认的用量，不得暴露原始响应或认证信息。适配器不获得原始会话数据库、来源定位、项目根路径或写库权限。
 
 供应商只生成候选，不控制外发授权、预算、判定证据真伪或提交事实。若适配器实现 `request_units` 以计量完整请求，需对最终序列化字节给出保守上界。核心会复核项目和会话、预占额度、拒绝结构或引用不合法的候选，并按失败类别结算或走规则降级。候选示例（`e1` 须确实出现在本轮证据里）：
 
 ```json
 {"facts":[{"kind":"rule","text":"发布前保留检查记录","evidence_ids":["e1"]}]}
 ```
+
+Stage 2 只发送匿名作用域、`a1` 等临时事实编号和必要的安全投影，不发送真实项目名、事实 ID 或线程定位。有效项目输入可在全局包中以匿名 key 和简报投影出现；若无法复核其资格，核心使用当前合格事实重建投影。适配器不改变排序、掩盖超限或重发。Stage 2 只接受严格的 `{"retirements":[],"brief":{...}}`，不接受模型添加的围栏；全局不能淘汰事实，项目只能提出本轮包内同类型、由旧到新的关系。Qoder 官方成功信封和 JSON Lines 最终信封是传输格式，不放宽候选要求。
 
 `rule_only`、`qoder_cli`、`openai_compatible` 是内置实现；前者必须能在无外部可执行文件、无密钥、无网络时独立工作。若将来实现 `custom_cmd`，最小扩展方式是 `stdin` 接收同一脱敏证据包、`stdout` 返回受约束 JSON，独立限制目录、进程组、时间、输出字节及外发权限。本期不注册该能力，不支持通过配置执行任意命令。
 

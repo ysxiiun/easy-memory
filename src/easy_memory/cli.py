@@ -14,24 +14,27 @@ from contextlib import closing
 from pathlib import Path
 
 from . import __version__
+from .briefs import active_projects, collect_inputs, public_brief
 from .budget import BudgetManager
+from .compact import compact, fit_report
 from .config import Config, init_home, load_config, managed_path, project_ignored, resolve_home
 from .database import connect_read, connect_write, transaction
-from .diagnostics import distill_sync_error, doctor, record_heartbeat, status
+from .diagnostics import compact_sync_error, distill_sync_error, doctor, health_warning, record_heartbeat, status
 from .distill import distill
 from .errors import EmemError
 from .facts import add_fact, correct_fact, enabled_projects, forget_fact, register_project
 from .launchd import install_launchd
 from .locking import writer_lock
 from .models import Kind, ProjectRef
-from .render import render_all
+from .render import ensure_l0, purge_brief_views, render_all
 from .scan import scan
-from .schema import SCHEMA_VERSION
-from .search import list_projects, recent, resolve_project, search, show, timeline
+from .schema import SCHEMA_VERSION, schema_version
+from .search import _explicit_cwd_project, list_projects, recent, resolve_project, search, show, timeline
 from .sources.t3_reader import local_filesystem
+from .sources.t3_sqlite import is_local_project
 from .util import canonical_json, now_ms, parse_time
 
-READ_COMMANDS = {"projects", "recent", "search", "timeline", "show", "status", "budget", "doctor"}
+READ_COMMANDS = {"brief", "projects", "recent", "search", "timeline", "show", "status", "budget", "doctor"}
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -109,9 +112,18 @@ def build_parser() -> argparse.ArgumentParser:
     distill_parser = commands.add_parser("distill", help="从复核后的证据蒸馏事实")
     distill_parser.add_argument("--dry-run", action="store_true")
     distill_parser.add_argument("--limit", type=_integer(1, 1000), default=20, metavar="N")
+    compact_parser = commands.add_parser("compact", help="整理有效事实并更新工作简报")
+    compact_parser.add_argument("--dry-run", action="store_true")
+    compact_parser.add_argument("--force", action="store_true")
     commands.add_parser("render", help="从 SQLite 重建受管 Markdown")
-    sync_parser = commands.add_parser("sync", help="依次采集、蒸馏及重建视图")
+    sync_parser = commands.add_parser("sync", help="依次采集、蒸馏、整理及重建视图")
     sync_parser.add_argument("--limit", type=_integer(1, 1000), default=20, metavar="N")
+    brief_parser = commands.add_parser("brief", help="只读查看全局或项目工作简报")
+    for scoped in (compact_parser, brief_parser):
+        selection = scoped.add_mutually_exclusive_group()
+        selection.add_argument("--project", metavar="KEY")
+        selection.add_argument("--cwd", metavar="DIR")
+        selection.add_argument("--global", dest="global_scope", action="store_true")
 
     projects = commands.add_parser("projects", help="按近期有效事实列出项目总览")
     projects.add_argument("--since", metavar="TIME")
@@ -160,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _initialize(home: Path, now: int) -> dict:
     """
-    初始化或补齐受管目录，保持既有 TOML 和已完成初始视图不变。
+    初始化或补齐受管目录，保留既有 TOML 并同步固定 L0。
 
     @param home 规范化的运行根。
     @param now 初始化 UTC 毫秒。
@@ -175,9 +187,10 @@ def _initialize(home: Path, now: int) -> dict:
             config = load_config(home)
             db_created = not config.db.exists()
             with closing(connect_write(config.db, initialize=True)) as con:
-                if config_created or db_created or any(not managed_path(home, path).is_file()
-                                                         for path in ("rules/L0.md", "views/global/preferences.md")):
+                if config_created or db_created or not managed_path(home, "views/global/preferences.md").is_file():
                     render_all(con, config, now)
+                else:
+                    ensure_l0(config)
         created = config_created or db_created
         return {"home": str(home), "schema_version": SCHEMA_VERSION, "created": created, "existing": not created}
     finally:
@@ -201,46 +214,72 @@ def _add_project(con, config: Config, args: argparse.Namespace):
         cwd = Path(args.cwd).expanduser().resolve(strict=True) if args.cwd is not None else Path.cwd().resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         raise EmemError("E_NOT_FOUND") from None
-    if not cwd.is_dir() or cwd == cwd.parent or cwd.is_relative_to(config.home) or not local_filesystem(cwd):
+    if not cwd.is_dir() or cwd == cwd.parent or cwd.is_relative_to(config.home):
         raise EmemError("E_NOT_FOUND")
-    chosen = resolve_project(projects, cwd=cwd, required=False)
+
+    by_id = {p["id"]: p for p in projects}
+    chosen = _explicit_cwd_project(con, cwd, by_id.keys(), required=False)
     if chosen is not None:
-        return chosen
-    # 禁止已被排除的来源根通过人工目录推断绕回同一项目。
-    roots = con.execute("SELECT root FROM projects WHERE root IS NOT NULL").fetchall()
-    if any(cwd.is_relative_to(root) for (root,) in roots) or project_ignored(
+        if not local_filesystem(cwd):
+            raise EmemError("E_NOT_FOUND")
+        return by_id[chosen]
+
+    if is_local_project(str(cwd), config.source["local_roots"]) is None or project_ignored(
             config.source["ignore_projects"], str(cwd), cwd.name, cwd):
         raise EmemError("E_NOT_FOUND")
     project = register_project(con, ProjectRef("manual", str(cwd), cwd.name, cwd))
     return con.execute("SELECT * FROM projects WHERE id=?", (project,)).fetchone()
 
 
+def _select_scope(con, config: Config, args: argparse.Namespace) -> int | None:
+    """
+    在同一命令快照中解析简报作用域，显式目录不回退隐藏项目。
+
+    @param con 已打开的命令数据库连接。
+    @param config 当前项目可见性配置。
+    @param args 已校验的互斥简报作用域。
+    @return 显式作用域 ID；未指定时为 None。
+    @throws EmemError 指定项目不存在、不可见或有歧义。
+    """
+    if args.project is None and args.cwd is None and not args.global_scope:
+        return None
+    projects = enabled_projects(con, config)
+    if args.cwd is not None:
+        return _explicit_cwd_project(con, args.cwd, {p["id"] for p in projects})
+    return resolve_project(projects, key="global" if args.global_scope else args.project)["id"]
+
+
 def sync(con, config: Config, now: int, *, limit: int = 20) -> dict:
     """
-    在同一次命令锁内串行处理三阶段，保留可安全提交的进度和失败原因。
+    在同一次命令锁内串行采集、蒸馏、整理和渲染，最后记录心跳。
 
     @param con 单写者保护下的独立库连接。
     @param config 同一轮使用的配置。
     @param now 采集观察的 UTC 毫秒。
     @param limit 最多处理的蒸馏任务数。
-    @return 三阶段的结果及是否降级。
-    @throws EmemError 已知阶段失败时携带最终阶段摘要。
+    @return 各阶段结果及是否降级。
+    @throws EmemError 已知阶段失败时携带最终阶段摘要及首个硬错误。
     """
     stages = {}
     failures = []
     for name, work in (("scan", lambda: scan(con, config, now)),
                        ("distill", lambda: distill(con, config, now_ms(), limit=limit)),
-                       ("render", lambda: render_all(con, config, now_ms()))):
+                       ("compact", lambda: compact(con, config, now_ms(), external_allowed="error" not in stages["scan"])),
+                       ("render", lambda: render_all(con, load_config(config.home), now_ms()))):
         try:
             stages[name] = work()
         except EmemError as exc:
             stages[name] = {**exc.details.get(name, {}), "error": exc.code}
             failures.append(exc.code)
+        except (sqlite3.Error, OSError):
+            stages[name] = {"error": "E_STORAGE"}
+            failures.append("E_STORAGE")
     sync_at = now_ms()
     reasons = stages["distill"].get("reasons", {})
-    sync_error = failures[0] if failures else distill_sync_error(reasons)
+    compact_reasons = stages["compact"].get("reasons", {})
+    sync_error = failures[0] if failures else distill_sync_error(reasons) or compact_sync_error(compact_reasons)
     circuit = BudgetManager(con, config).circuit_state(sync_at)["open"]
-    stages["degraded"] = bool(sync_error or circuit or "circuit_open" in reasons)
+    stages["degraded"] = bool(sync_error or circuit or "circuit_open" in reasons or "circuit_open" in compact_reasons)
     try:
         record_heartbeat(config, scan_at=now if "error" not in stages["scan"] else None, sync_at=sync_at,
                          sync_error=sync_error)
@@ -276,6 +315,15 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
                 return scan(con, config, now, dry_run=True)
             if name == "distill":
                 return distill(con, config, now, limit=args.limit, dry_run=True)
+            if name in {"brief", "compact"}:
+                con.execute("BEGIN")
+                selected = _select_scope(con, config, args)
+                if name == "compact":
+                    return compact(con, config, now, selected=selected, dry_run=True, force=args.force)
+                inputs = collect_inputs(con, config, now)
+                return public_brief(inputs.get(selected or 1), active_projects(inputs), config,
+                                    entries=selected is None, warning=health_warning(con, config, now),
+                                    migration_required=schema_version(con) == 1)
             if name == "projects":
                 return list_projects(con, config, now, since=since, limit=args.limit, include_empty=args.all)
             if name in {"search", "recent"}:
@@ -299,7 +347,7 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
     expiry = parse_time(expires, config.tz) if expires is not None else None
     if not config.db.is_file():
         raise EmemError("E_NOT_INITIALIZED")
-    with writer_lock(home), closing(connect_write(config.db)) as con:
+    with writer_lock(home), closing(connect_write(config.db, on_migrate=lambda: ensure_l0(config))) as con:
         if name == "sync":
             return sync(con, config, now, limit=args.limit)
         if name == "scan":
@@ -308,18 +356,31 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
             return result
         if name == "distill":
             return distill(con, config, now, limit=args.limit)
+        if name == "compact":
+            selected = _select_scope(con, config, args)
+            report = compact(con, config, now, selected=selected, force=args.force)
+            try:
+                report["render"] = render_all(con, load_config(home), now_ms())
+            except EmemError as exc:
+                raise EmemError(exc.code, compact=report, **exc.details) from None
+            return fit_report(report)
         if name == "render":
             return render_all(con, config, now)
         with transaction(con):
             if name == "add":
                 return add_fact(con, config, _add_project(con, config, args), args.kind, args.text, now, expiry)
             if name == "correct":
-                return correct_fact(con, config, args.public_id, args.text, now, kind=args.kind, expiry=expiry)
-            result = forget_fact(con, args.public_id, now)
+                result = correct_fact(con, config, args.public_id, args.text, now, kind=args.kind, expiry=expiry)
+            else:
+                result = forget_fact(con, args.public_id, now)
+            key = con.execute("""
+                SELECT p.project_key FROM facts f JOIN projects p ON p.id=f.project_id WHERE f.public_id=?
+                """, (args.public_id,)).fetchone()[0]
+            purge_brief_views(config, key)
         try:
             render_all(con, config, now)
         except EmemError as exc:
-            raise EmemError(exc.code, **exc.details, **result, rendered=False) from None
+            raise EmemError(exc.code, **exc.details, **result, committed=True, rendered=False) from None
         return {**result, "rendered": True}
 
 

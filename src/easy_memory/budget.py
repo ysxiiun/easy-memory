@@ -8,6 +8,7 @@
 from datetime import datetime, timedelta
 
 from .config import Config
+from .database import transaction
 from .models import Usage
 from .util import as_datetime, iso_time
 
@@ -30,6 +31,22 @@ SELECT count(*) AS calls,
                                            OR used_micro>reserved_micro) THEN 1 ELSE 0 END),0) AS overrun_calls
 FROM usage_ledger WHERE started_at>=? AND started_at<?
 """
+
+
+def recover_interrupted_calls(con, now: int) -> None:
+    """
+    在命令写锁内一并恢复两个阶段的预占；未知计费继续占用额度并参与熔断。
+
+    @param con 未开启事务的记忆库写连接。
+    @param now 发现中断的 UTC 毫秒。
+    @return 无。
+    """
+    with transaction(con):
+        con.execute("""
+            UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code='E_PROVIDER_INTERRUPTED'
+            WHERE state='reserved'
+            """, (now,))
+        con.execute("UPDATE distill_jobs SET state='queued' WHERE state='running'")
 
 
 class BudgetManager:
@@ -239,15 +256,79 @@ class BudgetManager:
         @param error 如实记录的本次降级错误码。
         @return 无。
         """
+        self._settle("job_id", job_id, now, usage, error)
+
+    def _settle(self, column: str, key: int, now: int, usage: Usage | None, error: str | None) -> None:
+        """
+        使用两阶段内部定义的账本键更新用量，不允许重复结算。
+
+        @param column 固定内部列名，只能为 job_id 或 id。
+        @param key 对应的账本定位值。
+        @param now 计费确认或结束时间。
+        @param usage 可确认用量，缺少时保留预占。
+        @param error 稳定错误码或 None。
+        @return 无。
+        """
         if usage is None:
-            self.mark_unknown(job_id, now, error)
+            self.con.execute(f"""
+                UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code=?
+                WHERE {column}=? AND state='reserved'
+                """, (now, error, key))
             return
         i, o = usage.input_tokens, usage.output_tokens
-        c = self._cost(i, o)
-        self.con.execute("""
-            UPDATE usage_ledger SET state='settled',ended_at=?,used_in=?,used_out=?,used_micro=?,error_code=?
-            WHERE job_id=? AND state='reserved'
-            """, (now, i, o, c, error, job_id))
+        self.con.execute(f"""
+            UPDATE usage_ledger SET state='settled',ended_at=max(started_at,?),used_in=?,used_out=?,used_micro=?,error_code=?
+            WHERE {column}=? AND state='reserved'
+            """, (now, i, o, self._cost(i, o), error, key))
+
+    def compact_replay_blocker(self, project_id: int, compact_key: str) -> str | None:
+        """
+        检查同一作用域和同一外发输入是否仍有未确认调用。
+
+        @param project_id 整理作用域内部 ID。
+        @param compact_key 实际可发送输入的稳定指纹。
+        @return 未确认调用的原因，没有冲突时为 None。
+        """
+        row = self.con.execute("""
+            SELECT 1 FROM usage_ledger WHERE compact_project_id=? AND compact_key=?
+            AND state IN ('reserved','unknown') LIMIT 1
+            """, (project_id, compact_key)).fetchone()
+        return "interrupted_request" if row else None
+
+    def reserve_compact(self, project_id: int, compact_key: str, now: int, input_units: int,
+                        output_units: int) -> tuple[int | None, str | None]:
+        """
+        在同一事务检查防重放和共用额度，只为合格请求写账本。
+
+        @param project_id 整理作用域内部 ID。
+        @param compact_key 本轮稳定输入指纹。
+        @param now UTC 预占时间。
+        @param input_units 完整请求的输入预占量。
+        @param output_units 最大输出预占量。
+        @return 账本主键与降级原因，仅成功预占时有主键。
+        """
+        reason = self.compact_replay_blocker(project_id, compact_key) or self.eligibility(now, input_units, output_units)
+        if reason:
+            return None, reason
+        entry = self.con.execute("""
+            INSERT INTO usage_ledger(compact_project_id,compact_key,provider,model,started_at,state,
+                                     reserved_in,reserved_out,reserved_micro)
+            VALUES(?,?,?,?,?,'reserved',?,?,?)
+            """, (project_id, compact_key, self.provider, self.model, now, input_units, output_units,
+                  self._cost(input_units, output_units))).lastrowid
+        return entry, None
+
+    def settle_entry(self, ledger_id: int, now: int, usage: Usage | None, error: str | None = None) -> None:
+        """
+        结算已预占的 Stage 2 调用；无法确认用量时保留预占与重放保护。
+
+        @param ledger_id 调用预占行主键。
+        @param now 调用确认结束的 UTC 毫秒。
+        @param usage 可核实的实际输入和输出量。
+        @param error 稳定失败码或 None。
+        @return 无。
+        """
+        self._settle("id", ledger_id, now, usage, error)
 
     def summarize(self, now: int) -> dict:
         """

@@ -7,15 +7,16 @@
 
 import hashlib
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 
-from .config import Config, project_ignored
-from .database import bump_revision
+from .config import Config, normalize_project_name, project_ignored
+from .database import bump_revision, invalidate_briefs
 from .errors import EmemError
-from .models import Kind, ProjectRef
+from .models import Kind, ProjectRef, Retirement
 from .preprocess import cjk_bigrams, content_digest, extract_entities, sanitize_text
-from .util import DAY_MS, clip_bytes, conservative_units, digest, normalize_text
+from .util import DAY_MS, canonical_json, clip_bytes, conservative_units, digest, normalize_text
 from .validation import MAX_FACT_BYTES
 
 # SQL 片段只使用模块固定别名和参数，不拼接用户输入。
@@ -47,11 +48,12 @@ def register_project(con, ref: ProjectRef) -> int:
     previous = con.execute("SELECT * FROM projects WHERE source=? AND external_id=?",
                            (ref.source, ref.external_id)).fetchone()
     root = str(ref.root) if ref.root else None
-    label = clip_bytes(sanitize_text(ref.name).text.replace("\n", " "), 256) or "项目"
+    label = normalize_project_name(ref.name) or "项目"
     if previous:
         enabled = int(ref.excluded is None)
         if (label, root, enabled) != (previous["name"], previous["root"], previous["enabled"]):
             con.execute("UPDATE projects SET name=?,root=?,enabled=? WHERE id=?", (label, root, enabled, previous["id"]))
+            invalidate_briefs(con, {previous["id"]})
             bump_revision(con)
         return previous["id"]
     key_hash = hashlib.sha256((ref.source + "\0" + ref.external_id).encode()).hexdigest()
@@ -92,22 +94,62 @@ def unindex_fact(con, fact_id: int) -> None:
     con.execute("DELETE FROM fact_entities WHERE fact_id=?", (fact_id,))
 
 
+def apply_retirements(con, project: int, retirements: tuple[Retirement, ...], now: int) -> None:
+    """
+    在正式整理事务内关闭旧事实和查询索引，保留证据及人工链。
+
+    @param con 当前 Stage 2 短事务。
+    @param project 本次被整理的内部项目 ID。
+    @param retirements 通过完整批次校验的自动替代关系。
+    @param now 统一的提交 UTC 毫秒。
+    @return 无。
+    @throws sqlite3.IntegrityError 当前事实不再符合原子淘汰条件。
+    """
+    for entry in retirements:
+        target = con.execute(f"SELECT valid_from,kind FROM facts f WHERE id=:id AND project_id=:project AND ({VALID})",
+                             {"id": entry.replaced_by, "project": project, "now": now}).fetchone()
+        if target is None:
+            raise sqlite3.IntegrityError("replacement unavailable")
+        changed = con.execute(f"""
+            UPDATE facts AS f SET status='superseded',valid_to=max(valid_from,:replacement_start),retired_at=:now
+            WHERE id=:old AND project_id=:project AND kind=:kind AND origin<>'manual' AND recorded_at<=:now AND ({VALID})
+            """, {"old": entry.old_id, "project": project, "kind": target["kind"],
+                  "replacement_start": target["valid_from"], "now": now}).rowcount
+        if changed != 1:
+            raise sqlite3.IntegrityError("retirement changed")
+        con.execute("INSERT INTO fact_retirements(old_id,replaced_by) VALUES(?,?)", (entry.old_id, entry.replaced_by))
+        unindex_fact(con, entry.old_id)
+
+
 def expire_facts(con, now: int) -> int:
     """
-    实体化到期状态，释放同项目活动摘要约束。
+    实体化到期状态，只清空依赖这些事实或无法排除依赖的简报。
 
     @param con 当前写事务连接。
     @param now UTC 毫秒。
     @return 刚失效的活动事实数。
     """
-    ids = con.execute("""
+    ids = [row[0] for row in con.execute("""
         UPDATE facts SET status='expired',retired_at=max(recorded_at,?)
         WHERE status='active' AND expires_at<=? RETURNING id
-        """, (now, now)).fetchall()
-    for (fact_id,) in ids:
+        """, (now, now))]
+    if not ids:
+        return 0
+    for fact_id in ids:
         unindex_fact(con, fact_id)
-    if ids:
-        bump_revision(con)
+
+    # 正式基线只追踪本作用域；临时正文和全局对子项目的依赖按生成时间保守排除。
+    affected = {row[0] for row in con.execute("""
+        SELECT DISTINCT b.project_id FROM facts f JOIN briefs b ON b.project_id IN (f.project_id,1)
+        WHERE f.id IN (SELECT value FROM json_each(?)) AND b.brief_json IS NOT NULL
+          AND (f.project_id<>1 OR f.kind IN ('preference','rule'))
+          AND (b.mode<>'provisional' AND EXISTS(SELECT 1 FROM brief_baseline x
+                                               WHERE x.project_id=b.project_id AND x.fact_id=f.id)
+               OR (f.expires_at>b.generated_at AND (b.mode='provisional' OR f.project_id<>b.project_id
+                   OR NOT EXISTS(SELECT 1 FROM brief_baseline x WHERE x.project_id=b.project_id))))
+        """, (canonical_json(ids),))}
+    invalidate_briefs(con, affected, include_global=False)
+    bump_revision(con)
     return len(ids)
 
 
@@ -121,6 +163,10 @@ def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     @param forgotten 是否由遗忘操作引起，须同时移除证据关联。
     @return 无。
     """
+    affected = {r[0] for r in con.execute("""
+        SELECT DISTINCT f.project_id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
+        WHERE x.event_id=? AND f.status IN ('active','review')
+        """, (event_id,))}
     ids = con.execute("""
         SELECT f.id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
         WHERE x.event_id=? AND f.origin<>'manual' AND f.status IN ('active','review')
@@ -135,7 +181,8 @@ def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
         unindex_fact(con, fact_id)
     if forgotten:
         con.execute("DELETE FROM fact_evidence WHERE event_id=?", (event_id,))
-    if ids:
+    if affected:
+        invalidate_briefs(con, affected)
         bump_revision(con)
 
 
@@ -198,6 +245,8 @@ def _insert(con, project: int, kind: Kind, body: str, checksum: str, evidence, n
     con.executemany("INSERT INTO fact_evidence(fact_id,event_id) VALUES(?,?)", ((fact_id, e) for e in evidence))
     if status == "active":
         index_fact(con, fact_id, body)
+        if project != 1 or kind in {Kind.PREFERENCE, Kind.RULE}:
+            invalidate_briefs(con, {project})
     bump_revision(con)
     return public_id
 
@@ -319,6 +368,7 @@ def correct_fact(con, config: Config, public_id: str, body: str, now: int, *,
     event = _manual_evidence(con, text, now)
     new_id = _insert(con, pid, kind, text, checksum, (event,), now, occurred=now, status="active",
                      origin="manual", expiry=expiry, supersedes=old["id"])
+    invalidate_briefs(con, {pid})
     return {"old_id": public_id, "new_id": new_id, "status": "active"}
 
 
@@ -363,6 +413,9 @@ def forget_fact(con, public_id: str, now: int) -> dict:
                 revoke_evidence(con, event, now)
                 _reassess(con, event, now, forgotten=True)
     con.executemany("DELETE FROM fact_evidence WHERE fact_id=?", ((i,) for i in ids))
+    con.executemany("DELETE FROM fact_retirements WHERE old_id=? OR replaced_by=?", ((i, i) for i in ids))
+    con.executemany("DELETE FROM brief_baseline WHERE fact_id=?", ((i,) for i in ids))
+    invalidate_briefs(con, {anchor["project_id"]})
     bump_revision(con)
     return {"forgotten_versions": len(chain), "tombstones": count}
 
@@ -401,7 +454,11 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
             continue
         if prior:
             if prior["status"] == "active":
-                con.executemany("INSERT OR IGNORE INTO fact_evidence VALUES(?,?)", ((prior["id"], e["id"]) for e in evidence))
+                added = con.executemany("INSERT OR IGNORE INTO fact_evidence VALUES(?,?)",
+                                        ((prior["id"], e["id"]) for e in evidence)).rowcount
+                if added:
+                    invalidate_briefs(con, {project})
+                    bump_revision(con)
             continue
         occurred = max(e["occurred_at"] for e in evidence if e["role"] == "user") if any(
             e["role"] == "user" for e in evidence) else max(e["occurred_at"] for e in evidence)

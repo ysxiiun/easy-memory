@@ -25,9 +25,27 @@ def main() -> int:
     out = json.loads(sys.stdin.read())
     report.write_text(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "files": os.listdir(), "stdin": out}))
     value = {"facts": []}
+    if out["schema"] == 2:
+        brief = dict.fromkeys(("position", "architecture", "deliverables", "open_items"), "可核实的合成正文")
+        if out["scope"] == "global":
+            brief = {"preferences": "合成全局偏好", "workstreams": [
+                {"project": p["project"], "summary": "合成项目主线"} for p in out["projects"]]}
+        value = {"retirements": [], "brief": brief}
     success = {"type": "result", "subtype": "success", "is_error": False,
                "result": json.dumps(value), "usage": {"input_tokens": 30, "output_tokens": 2}}
-    if mode == "error":
+    if mode == "no-usage":
+        del success["usage"]
+        success["result"] = value
+    elif mode == "duplicate" or mode == "duplicate-in-envelope":
+        invalid = '{"brief":{"type":"合成字段"},"brief":{},"retirements":[]}'
+        if mode == "duplicate":
+            print(invalid)
+            return 0
+        success["result"] = invalid
+    elif mode == "broken-stream":
+        print('{"type":"system"}\n{"type":"result"')
+        return 0
+    elif mode == "error":
         success["is_error"] = True
     elif mode == "terminal":
         success["stop_reason"] = "max_tokens"

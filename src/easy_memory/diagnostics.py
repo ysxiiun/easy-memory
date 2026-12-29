@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
+from .briefs import brief_status
 from .budget import BudgetManager
 from .config import Config, managed_path
 from .database import check_features
@@ -86,6 +87,17 @@ def distill_sync_error(reasons: dict[str, int]) -> str | None:
     local_or_obsolete = {"sensitive_evidence", "project_not_authorized", "E_CANDIDATE_INVALID",
                          "snapshot_changed", "project_excluded", "circuit_open"}
     return next((reason for reason in reasons if reason not in local_or_obsolete), None)
+
+
+def compact_sync_error(reasons: dict[str, int]) -> str | None:
+    """
+    识别整理阶段需要写入同步心跳的预算和供应商故障。
+
+    @param reasons 当前整理阶段的稳定原因及计数。
+    @return 首个应写入心跳的故障；正常保护与实时熔断不写心跳。
+    """
+    return next((reason for reason in reasons if reason.startswith("E_PROVIDER_")
+                 or reason in {"budget_exhausted", "E_BUDGET_PRICE_MISSING"}), None)
 
 
 def _sync_health(marker: dict, config: Config, now: int, circuit: dict) -> dict:
@@ -194,7 +206,7 @@ def check_provider(config: Config) -> dict:
     except ProviderError as exc:
         error = exc.code
     return {"name": provider.name, "available": error is None, "error": error,
-            "authorized_projects": len(config.distill["external_projects"])}
+            "external_scope": "disabled" if provider.name == "rule_only" else "all_eligible_local"}
 
 
 def check_source(config: Config) -> dict:
@@ -248,7 +260,8 @@ def status(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
             "sync": health, "scheduler": check_scheduler(probe=scheduler_probe), "circuit": circuit,
             "preference_review_due": review,
             "degraded": health["state"] != "healthy", "fallback_reasons": recent,
-            "views": {"revision": revision, "rendered_revision": rendered, "pending": revision != rendered}}
+            "views": {"revision": revision, "rendered_revision": rendered, "pending": revision != rendered},
+            "briefs": brief_status(con, config, now)}
 
 
 def doctor(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
@@ -266,7 +279,8 @@ def doctor(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
     storage, source, provider = check_storage(con), check_source(config), check_provider(config)
     degraded = (snapshot["degraded"] or not storage["ok"] or source["error"] is not None
                 or not provider["available"] or not all(sqlite[name] for name in ("trigram", "unicode61", "json")))
-    return {"python": sys.version.split()[0], "sqlite": sqlite, "config": {"ok": True},
+    return {"python": sys.version.split()[0], "sqlite": sqlite,
+            "config": {"ok": True, "deprecated_keys": list(config.deprecated_keys)},
             "storage": storage, "source": source, "provider": provider,
             "scheduler": snapshot["scheduler"], "sync": snapshot["sync"], "circuit": snapshot["circuit"],
-            "views": snapshot["views"], "degraded": degraded}
+            "views": snapshot["views"], "briefs": snapshot["briefs"], "degraded": degraded}

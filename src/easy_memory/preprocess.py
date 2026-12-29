@@ -92,18 +92,67 @@ PATH_WRAPPED = re.compile(
     r"""|(?P<quote>["`]|(?<![A-Za-z0-9])')(?P<literal>[^\n]*?)(?P=quote)"""
     r"|“(?P<double>[^”\n]*)”|‘(?P<single>[^’\n]*)’"
 )
-CJK_PUNCTUATION = "，。、；：！？（）【】《》〈〉“”‘’「」『』"
+CJK_PUNCTUATION = "，。、；：！？（）【】《》〈〉“”‘’「」『』…"
 NFKC_SPAN = re.compile(rf"[^{CJK_PUNCTUATION}]+")
 PATH_SEPARATOR = re.compile(rf"[\s{CJK_PUNCTUATION}]+")
 PATH_BRACKETS = {"(": ")", "[": "]", "{": "}", "<": ">"}
-PATH_LINE_SUFFIX = re.compile(r"(?:#L[0-9]+(?:-L[0-9]+)?|:[0-9]+(?:-[0-9]+)?)\Z")
+LINE_REFERENCE = (
+    r"(?:#L[0-9]+(?:C[0-9]+)?(?:-L?[0-9]+(?:C[0-9]+)?)?"
+    r"|[:：][0-9]+(?:[:：][0-9]+)?(?:-[0-9]+(?:[:：][0-9]+)?)?)"
+)
+PATH_LINE_SUFFIX = re.compile(rf"{LINE_REFERENCE}\Z")
 PATH_CHINESE_PROSE = re.compile(rf"{CJK.pattern}(?:\s*/\s*{CJK.pattern})+")
 PATH_ATTACHED_SLASH = re.compile(r"(?<!\s)/|/(?!\s)")
 PATH_SPACED = re.compile(
     rf"(?<![^\s{CJK_PUNCTUATION}])[A-Za-z0-9_@+.-]+[ \t]+/[ \t]+"
     rf"[^/\s{CJK_PUNCTUATION}]+\.[A-Za-z0-9][^/\s{CJK_PUNCTUATION}]*(?=\Z|[\s{CJK_PUNCTUATION}])"
 )
-ABS_REFERENCE = re.compile(r"(?<![\w:./\\])(?:[A-Za-z]:[/\\]|/|~[/\\]|\.\.[/\\])[^\s`<>]+")
+COMPACT_HOST = r"(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|test|example|invalid|cn)"
+PROTOCOL_RELATIVE = rf"//{COMPACT_HOST}(?::[0-9]+)?(?![A-Za-z0-9_.:-])"
+ABS_PREFIX = r"(?:[A-Za-z]:[/\\]|~[/\\]|\.\.[/\\])"
+ABS_ASCII_LEFT = r"[A-Za-z0-9_./\\]"
+ABS_CHAR = rf"[^\s`<>{CJK_PUNCTUATION}]"
+# 多字符键的冒号不是盘符；双斜杠只有明确连接网络主机时才保留。
+ABS_UNIX = rf"(?:(?<![A-Za-z]:)|(?<={ABS_ASCII_LEFT}[A-Za-z]:))(?!(?ai:{PROTOCOL_RELATIVE}))/++"
+ABS_REFERENCE = re.compile(
+    rf"(?:(?<!{ABS_ASCII_LEFT}){ABS_PREFIX}"
+    rf"|(?<![\w./\\]){ABS_UNIX}"
+    rf"|(?<!{ABS_ASCII_LEFT}){ABS_UNIX}(?=[A-Za-z0-9_.+-]+/{ABS_CHAR}|"
+    r"(?:Users|home|opt|etc|var|tmp|private|usr|bin|sbin|lib|srv|mnt|Volumes|Applications|Library|System|root|proc|sys|dev)"
+    rf"(?=/|\b))){ABS_CHAR}+"
+)
+FILE_CHAR = r"[\w.+-]"
+FILE_UNICODE_SEGMENT = rf"(?:(?a:{FILE_CHAR})*+(?![\x00-\x7f]){FILE_CHAR})"
+# 行首没有显式分隔时不把中文动词并入相邻的 ASCII 文件名。
+UNICODE_FILE_STEM = (
+    rf"(?:(?<=[^\w/\\.\n]){FILE_UNICODE_SEGMENT}{FILE_CHAR}*"
+    rf"|(?m:^){FILE_UNICODE_SEGMENT}+[0-9_.+-]*)"
+)
+BARE_FILE = re.compile(
+    rf"(?:{UNICODE_FILE_STEM}|(?<![A-Za-z0-9_./@+-])\.?[A-Za-z0-9_][A-Za-z0-9_.+-]*)\."
+    r"(?ai:pyi?|toml|jsonl?|ya?ml|ini|cfg|conf|xml|sql|[cm]?jsx?|tsx?|java|kt|gradle|go|rs|rb|sh|bash|zsh|"
+    r"css|scss|html|txt|md|properties|lock|swift|c|cc|cpp|hpp?|csv|tsv|vue|svelte|proto|graphql|gql|"
+    r"env|log|pdf|xlsx|docx|png|jpe?g|svg|wasm)"
+    r"(?![A-Za-z0-9_/@+-]|\.[A-Za-z0-9_-])"
+)
+FILE_EXTENSION = r"\.[A-Za-z][A-Za-z0-9_+-]{0,11}"
+BACKTICK_SPAN = re.compile(r"`([^`\n]+)`")
+QUOTED_FILENAME = re.compile(rf"[^/\\\n]+?{FILE_EXTENSION}")
+CODE_EXPRESSION = re.compile(r"[()\[\]{}=;<>|&$*?!]")
+FILE_WITH_LINE = re.compile(
+    rf"((?:{UNICODE_FILE_STEM}|(?<![A-Za-z0-9_./+-])[A-Za-z0-9_.+-]+){FILE_EXTENSION}){LINE_REFERENCE}"
+    r"(?![A-Za-z0-9_+-]|\.[A-Za-z0-9_+-])"
+)
+FILE_REFERENCE = re.compile(rf"{FILE_WITH_LINE.pattern}|{BARE_FILE.pattern}")
+REFERENCE_BRACKETS = {"(": ")", "[": "]"}
+URL_CHAR = re.compile(r"[A-Za-z0-9._~:/?#@!$&*+,;=%-]")
+URL_START = re.compile(
+    r"(?ai:(?<![A-Za-z0-9_+./@-])(?:"
+    r"(?P<scheme>(?!file://)[a-z][a-z0-9+.-]*://)"
+    rf"|(?<!file:){PROTOCOL_RELATIVE}|{COMPACT_HOST}(?::[0-9]+)?/"
+    rf"|(?P<port>{COMPACT_HOST}:[0-9]+(?![A-Za-z0-9_:-]|\.[A-Za-z0-9_-]))))"
+)
+IRI_SEGMENT = re.compile(r"(?=[^\x00-\x7f])\w[\w.~-]*(?=[/?#])")
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +316,70 @@ def _clean_fragment(text: str) -> CleanText:
     return CleanText(clean.text, sensitive or clean.sensitive)
 
 
+def _balanced_reference_end(text: str, start: int, chars: re.Pattern[str], *, iri: bool = False) -> int:
+    """
+    从引用正文起点向后扫描，遇外层或失配括号停止，剔除未闭合的末尾括号段。
+
+    @param text 包含引用的可见文本。
+    @param start 引用正文的起始下标。
+    @param chars 括号外的合法单字符规则。
+    @param iri 是否允许由明确分隔符夹住的国际化 URL 段。
+    @return 平衡且合法的引用终点，不含终止符。
+    """
+    end, opened = start, []
+    while end < len(text):
+        char = text[end]
+        if char in REFERENCE_BRACKETS:
+            opened.append((REFERENCE_BRACKETS[char], end))
+        elif char in ")]":
+            if not opened or opened[-1][0] != char:
+                break
+            opened.pop()
+        elif not chars.fullmatch(char):
+            # 非 ASCII 段须在网址内有独立分隔，不把相邻中文正文当成网址。
+            segment = IRI_SEGMENT.match(text, end) if iri and text[end - 1] in "/?#" else None
+            if not segment:
+                break
+            end = segment.end()
+            continue
+        end += 1
+    return opened[0][1] if opened else end
+
+
+def _iter_url_spans(text: str) -> list[tuple[int, int]]:
+    """
+    定位外部 URL 的完整区间；支持嵌套括号，不吸收外层括号、句读或 file 协议。
+
+    @param text 待扫描的可见文本。
+    @return 按起点排序的互不重叠区间。
+    """
+    spans, end = [], 0
+    for anchor in URL_START.finditer(text):
+        if anchor.start() < end:
+            continue
+        start = anchor.end()
+        end = start if anchor["port"] else _balanced_reference_end(text, start, URL_CHAR, iri=True)
+        while end > start and text[end - 1] in ".,;:!?":
+            end -= 1
+        if not anchor["scheme"] or end > start:
+            spans.append((anchor.start(), end))
+    return spans
+
+
+def without_compact_urls(text: str) -> str:
+    """
+    屏蔽边界明确的网络地址，不删除紧邻的正文或本地引用。
+
+    @param text 待扫描路径的可见文本。
+    @return 将网址替换为空格后的文本。
+    """
+    parts, start = [], 0
+    for left, right in _iter_url_spans(text):
+        parts.extend((text[start:left], " "))
+        start = right
+    return "".join((*parts, text[start:]))
+
+
 def _bare_path(token: str) -> str:
     """
     只去裸路径外的句读和真正包裹整个路径的括号。
@@ -301,6 +414,8 @@ def _path_literal(literal: str) -> str | None:
         scheme, literal = literal.split("://", 1)
         if scheme.lower() != "file":
             return None
+    elif literal.startswith("//") and _iter_url_spans(literal) == [(0, len(literal))]:
+        return None
     literal = PATH_LINE_SUFFIX.sub("", literal)
     token = literal.strip()
     if token == "/" or PATH_CHINESE_PROSE.fullmatch(token):
@@ -340,6 +455,11 @@ def extract_paths(text: str) -> set[str]:
         if "/" not in literal:
             continue
         bare.append(text[start:ref_start])
+        if _iter_url_spans(literal):
+            bare.append(literal)
+            start = ref_end
+            continue
+
         boundary = PATH_SEPARATOR.search(text, ref_end)
         start = boundary.start() if boundary else len(text)
         suffix = text[ref_end:start].rstrip(".,;:!?")
@@ -349,11 +469,45 @@ def extract_paths(text: str) -> set[str]:
             paths.add(path)
 
     bare.append(text[start:])
-    unwrapped = "\n".join(bare)
+    unwrapped = without_compact_urls("\n".join(bare))
     tokens = PATH_SEPARATOR.split(unwrapped)
     # 两侧都留空格时，仍将带目录名和文件名的写法作为完整引用核对。
     tokens.extend(match[0] for match in PATH_SPACED.finditer(unwrapped))
-    paths.update(path for token in tokens if "/" in token and (path := _path_literal(_bare_path(token))))
+    for token in tokens:
+        if "/" not in token:
+            continue
+        literal = _bare_path(token)
+        absolute = [match[0] for match in ABS_REFERENCE.finditer(literal)]
+        paths.update(path for ref in absolute or (literal,) if (path := _path_literal(ref)))
+    return paths
+
+
+def extract_compact_paths(text: str) -> set[str]:
+    """
+    为整理输入与输出统一核验路径与文件名；带空格的反引号文件名不可拆开。
+
+    @param text 本轮发送材料或待核验正文。
+    @return 去除行号并保留大小写的本地文件引用，不含普通网址。
+    """
+    visible = normalize_visible_text(text).replace("\\", "/")
+    local = without_compact_urls(visible)
+    paths = extract_paths(visible)
+
+    def unquote(match: re.Match[str]) -> str:
+        """
+        完整文件名只核对一次；其余反引号正文保留内部文件引用供后续扫描。
+
+        @param match 一段反引号引用。
+        @return 由空格隔开的内部原文；已提取完整文件名时只返回空格。
+        """
+        name = PATH_LINE_SUFFIX.sub("", match[1].strip())
+        if QUOTED_FILENAME.fullmatch(name) and not CODE_EXPRESSION.search(name):
+            paths.add(name)
+            return " "
+        return f" {match[1]} "
+
+    bare = BACKTICK_SPAN.sub(unquote, local)
+    paths.update(match[1] or match[0] for match in FILE_REFERENCE.finditer(bare))
     return paths
 
 
@@ -382,13 +536,18 @@ def sanitize_text(text: str, *, home: Path | None = None, project: Path | None =
     text = "\n".join(parts)
     if project is not None and project != Path("/"):
         text = text.replace(str(project) + "/", "./")
-        text = re.sub(re.escape(str(project)) + r"(?=\s|$)", "项目目录", text)
+        text = re.sub(re.escape(str(project)) + rf"(?=[\s{CJK_PUNCTUATION}]|\Z)", "项目目录", text)
     for prefix in (home, Path.home()):
         if prefix is not None and prefix != Path("/"):
             text = re.sub(re.escape(str(prefix)) + r"(?=[/\s]|$)", "~", text)
     text = PERSONAL.sub("~", text)
-    text = ABS_REFERENCE.sub(lambda m: m[0] if m[0].startswith(("~/", "~\\")) else "[本地路径]", text)
-    text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip()).strip()
+    parts, start = [], 0
+    for left, right in [*_iter_url_spans(text), (len(text), len(text))]:
+        plain = ABS_REFERENCE.sub(lambda match: match[0] if match[0].startswith(("~/", "~\\")) else "[本地路径]",
+                                  text[start:left])
+        parts.extend((plain, text[left:right]))
+        start = right
+    text = "\n".join(" ".join(line.split()) for line in "".join(parts).splitlines() if line.strip()).strip()
     sensitive = sensitive or clean.sensitive or REDACTED in text
     if sensitive and not text.replace(REDACTED, "").strip(" \n:;,.，；。"):
         return CleanText("", True)

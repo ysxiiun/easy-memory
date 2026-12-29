@@ -1,5 +1,5 @@
 """
-SQLite v1 数据结构和事务化版本迁移。
+SQLite 记忆库数据结构和逐版本事务迁移。
 
 @since 2026-12-28
 @author Easy Coding With Qoder
@@ -9,7 +9,7 @@ import sqlite3
 
 from .errors import EmemError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MIGRATIONS = {1: """
 CREATE TABLE schema_migrations(
  version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
@@ -152,6 +152,64 @@ INSERT INTO view_state VALUES(1,0,-1);
 
 INSERT INTO schema_migrations
  VALUES(1,CAST(strftime('%s','now') AS INTEGER)*1000);
+""", 2: """
+CREATE TABLE briefs(
+ project_id INTEGER PRIMARY KEY REFERENCES projects(id),
+ brief_json TEXT, source_hash TEXT, generated_at INTEGER,
+ provider TEXT CHECK(provider IN ('rule_only','qoder_cli','openai_compatible')),
+ mode TEXT CHECK(mode IN ('provisional','local','external','fallback')),
+ fallback_reason TEXT,
+ limited INTEGER NOT NULL DEFAULT 0 CHECK(limited IN (0,1)),
+ last_compacted_at INTEGER,
+ pending_global INTEGER NOT NULL DEFAULT 0
+  CHECK(pending_global IN (0,1) AND (project_id=1 OR pending_global=0)),
+ CHECK((brief_json IS NULL AND source_hash IS NULL AND generated_at IS NULL
+        AND provider IS NULL AND mode IS NULL AND fallback_reason IS NULL AND limited=0)
+    OR (brief_json IS NOT NULL AND source_hash IS NOT NULL AND length(source_hash)=64
+        AND generated_at IS NOT NULL AND provider IS NOT NULL AND mode IS NOT NULL
+        AND (mode='fallback')=(fallback_reason IS NOT NULL)
+        AND (mode='external')=(provider<>'rule_only'))));
+
+CREATE TABLE brief_baseline(
+ project_id INTEGER NOT NULL REFERENCES briefs(project_id) ON DELETE CASCADE,
+ fact_id INTEGER NOT NULL REFERENCES facts(id),
+ PRIMARY KEY(project_id,fact_id)) WITHOUT ROWID;
+
+CREATE TABLE fact_retirements(
+ old_id INTEGER PRIMARY KEY REFERENCES facts(id),
+ replaced_by INTEGER NOT NULL REFERENCES facts(id),
+ CHECK(old_id<>replaced_by));
+CREATE INDEX by_replacement ON fact_retirements(replaced_by);
+
+CREATE TABLE usage_ledger_v2(
+ id INTEGER PRIMARY KEY, job_id INTEGER UNIQUE REFERENCES distill_jobs(id),
+ compact_project_id INTEGER REFERENCES projects(id), compact_key TEXT,
+ provider TEXT NOT NULL, model TEXT NOT NULL,
+ started_at INTEGER NOT NULL, ended_at INTEGER,
+ state TEXT NOT NULL CHECK(state IN ('reserved','settled','unknown')),
+ reserved_in INTEGER NOT NULL, reserved_out INTEGER NOT NULL,
+ reserved_micro INTEGER NOT NULL,
+ used_in INTEGER, used_out INTEGER, used_micro INTEGER, error_code TEXT,
+ CHECK((job_id IS NOT NULL AND compact_project_id IS NULL AND compact_key IS NULL)
+    OR (job_id IS NULL AND compact_project_id IS NOT NULL
+        AND compact_key IS NOT NULL AND length(compact_key)=64)),
+ CHECK(min(reserved_in,reserved_out,reserved_micro)>=0),
+ CHECK(state<>'settled' OR
+       (used_in IS NOT NULL AND used_out IS NOT NULL AND used_micro IS NOT NULL
+        AND min(used_in,used_out,used_micro)>=0)));
+INSERT INTO usage_ledger_v2(
+ id,job_id,provider,model,started_at,ended_at,state,reserved_in,reserved_out,
+ reserved_micro,used_in,used_out,used_micro,error_code)
+SELECT id,job_id,provider,model,started_at,ended_at,state,reserved_in,reserved_out,
+ reserved_micro,used_in,used_out,used_micro,error_code FROM usage_ledger;
+DROP TABLE usage_ledger;
+ALTER TABLE usage_ledger_v2 RENAME TO usage_ledger;
+CREATE INDEX by_period ON usage_ledger(started_at);
+CREATE INDEX by_model ON usage_ledger(provider,model,id DESC);
+CREATE UNIQUE INDEX compact_unresolved ON usage_ledger(compact_project_id,compact_key)
+ WHERE compact_project_id IS NOT NULL AND state IN ('reserved','unknown');
+UPDATE view_state SET revision=revision+1 WHERE id=1;
+INSERT INTO schema_migrations VALUES(2,CAST(strftime('%s','now') AS INTEGER)*1000);
 """}
 
 
