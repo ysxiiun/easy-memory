@@ -505,7 +505,8 @@ def _compact_project(body: dict, limit: int, filtered: Counter[str]) -> tuple[di
 
 def _compact_global(body: dict, packet: CompactPacket, filtered: Counter[str]) -> tuple[dict, bool, bool]:
     """
-    规范全局画像和实发项目主线；主线先选首条有效项，再按近期排序和裁剪。
+    规范全局画像和实发项目主线，兼容画像字符串数组与按匿名键组织的主线字典。
+    主线先选首条有效项，再按近期排序和裁剪。
 
     @param body 模型提供的全局简报根对象。
     @param packet 当前调用实际发送的匿名项目及画像。
@@ -513,19 +514,23 @@ def _compact_global(body: dict, packet: CompactPacket, filtered: Counter[str]) -
     @return 规范正文、是否缺少项目覆盖、是否发生容量裁剪。
     @throws EmemError 整份结构或正文无效，或文本命中硬敏感条件。
     """
-    entries = body.get("workstreams")
-    preferences = _compact_text(body.get("preferences"), filtered)
-    if type(entries) is not list or preferences is None:
+    entries, preferences = body.get("workstreams"), body.get("preferences")
+    if type(preferences) is list and all(type(line) is str for line in preferences):
+        preferences = "\n".join(preferences)
+    preferences = _compact_text(preferences, filtered)
+    if type(entries) not in (list, dict) or preferences is None:
         _reject_candidate("schema_invalid", filtered)
+
+    if type(entries) is dict:
+        rows = ((key, value.get("summary") if type(value) is dict else value) for key, value in entries.items())
+    else:
+        rows = ((row.get("project"), row.get("summary")) if type(row) is dict else (None, None)
+                for row in entries)
 
     ordered = [p.key for p in sorted(packet.projects, key=lambda p: recency_key(p.latest_at, p.key))]
     projects, by_key = set(ordered), {}
-    for row in entries:
-        if type(row) is not dict:
-            filtered["invalid_workstream"] += 1
-            continue
-        summary = _compact_text(row.get("summary"), filtered)
-        key = row.get("project")
+    for key, value in rows:
+        summary = _compact_text(value, filtered)
         if type(key) is not str or key not in projects or key in by_key or not summary or summary == EMPTY_SECTION:
             filtered["invalid_workstream"] += 1
             continue

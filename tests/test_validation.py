@@ -9,10 +9,10 @@ import json
 from collections import Counter
 
 from easy_memory.errors import EmemError
-from easy_memory.models import Evidence, EvidencePacket
+from easy_memory.models import CompactFact, CompactPacket, CompactProject, Evidence, EvidencePacket, Kind
 from easy_memory.preprocess import extract_paths
-from easy_memory.validation import validate_candidates, validate_usage
-from tests.support import IsolatedTest
+from easy_memory.validation import validate_candidates, validate_compact_result, validate_usage
+from tests.support import AT, IsolatedTest
 
 
 class ValidationTest(IsolatedTest):
@@ -129,3 +129,50 @@ class ValidationTest(IsolatedTest):
         for reference, path in (('"src/core.py".bak', "src/core.py.bak"), ("'src/core.py'.tmp", "src/core.py.tmp"),
                                 ("`src/core.py`,old", "src/core.py,old"), ("`src/a，b.py`", "src/a，b.py")):
             self.assertEqual(extract_paths(f"必须修改 {reference}。"), {path})
+
+    def test_global_compact_rejects_wrong_shapes_and_empty_briefs(self):
+        """
+        有效的另一栏不能掩盖字段类型错误；两栏均无有效正文时仍整份拒收。
+
+        @return 无。
+        """
+        profile = "长期偏好。"
+        fact = CompactFact(1, "a1", 1, Kind.PREFERENCE, "manual", profile, "fixture", AT, AT)
+        packet = CompactPacket("global", (fact,), (CompactProject("p_1", (), AT),))
+        work = {"p_1": "合格主线。"}
+        cases = [(profile, value, {}) for value in ("主线", 123, None, False)]
+        cases += [(value, work, {}) for value in ([123], [profile, 123], {}, None)]
+        cases += [([], {}, {}), ("", {"p_1": "暂无可核实记录。"}, {"invalid_workstream": 1})]
+        for preferences, workstreams, item_filters in cases:
+            with self.subTest(preferences=preferences, workstreams=workstreams):
+                filtered = Counter()
+                body = {"preferences": preferences, "workstreams": workstreams}
+                with self.assertRaises(EmemError) as refused:
+                    validate_compact_result({"retirements": [], "brief": body}, packet, filtered_reasons=filtered)
+                self.assertEqual((refused.exception.code, refused.exception.details["reason"], filtered),
+                                 ("E_CANDIDATE_INVALID", "schema_invalid", {"schema_invalid": 1, **item_filters}))
+
+        body = {"preferences": ["# 偏好一", "- 偏好二", "甲" * 1200], "workstreams": {}}
+        filtered = Counter()
+        accepted = validate_compact_result({"retirements": [], "brief": body}, packet, filtered_reasons=filtered)
+        self.assertEqual(json.loads(accepted.brief_json), {"preferences": "偏好一\n偏好二", "workstreams": []})
+        self.assertEqual(filtered, {"truncated": 1})
+
+    def test_global_compact_rejects_hard_secrets_in_alternate_shapes(self):
+        """
+        两种字典主线值及画像数组内的硬敏感内容都拒收整份简报。
+
+        @return 无。
+        """
+        packet = CompactPacket("global", projects=(CompactProject("p_1", (), AT),))
+        secret = "Bearer " + "fixtureonly0011223344556677"
+        work = {"p_1": "合格主线。"}
+        cases = (("", {"p_1": secret}), ("", {**work, "p_unknown": {"summary": secret}}), (["偏好一", secret], work))
+        for i, (preferences, workstreams) in enumerate(cases):
+            with self.subTest(case=i):
+                filtered = Counter()
+                body = {"preferences": preferences, "workstreams": workstreams}
+                with self.assertRaises(EmemError) as refused:
+                    validate_compact_result({"retirements": [], "brief": body}, packet, filtered_reasons=filtered)
+                self.assertEqual((refused.exception.code, refused.exception.details["reason"], filtered),
+                                 ("E_CANDIDATE_INVALID", "sensitive_output", {"sensitive_output": 1}))

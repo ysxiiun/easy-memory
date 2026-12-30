@@ -35,9 +35,11 @@ COMPACT_PROMPT = (
     '只返回严格 JSON，根键为 retirements 和 brief；替代项为 old_id、replaced_by 和可选 reason，遵守 max_retirements。'
     '项目 brief 包含 position、architecture、deliverables、open_items 四个文本栏。'
     f'项目四栏规范 JSON 上限 {PROJECT_BRIEF_BYTES} UTF-8 字节，全局正文上限 {GLOBAL_BRIEF_BYTES} UTF-8 字节。'
-    '全局 retirements 为空，brief 含 preferences 和 workstreams。preferences 只根据 facts 自然归纳长期画像与跨项目规范，不从单项目约定推断偏好。'
+    '全局只返回严格 JSON：{"retirements":[],"brief":{"preferences":"文本","workstreams":[{"project":"项目匿名键","summary":"摘要"}]}}；'
+    'preferences 为单个字符串，workstreams 为对象数组（每项固定键 project 与 summary），近期优先。'
+    'preferences 只根据 facts 自然归纳长期画像与跨项目规范，不从单项目约定推断偏好。'
     f'preferences 的规范 JSON 字符串上限 {GLOBAL_PROFILE_BYTES} UTF-8 字节。'
-    '每个项目使用所给的匿名键并返回一个 summary，近期优先；通常以一至两句概括，必要时按主题分行，避免堆砌日志、单号和提交 hash。'
+    '每个项目使用所给的匿名键并返回一个 summary；通常以一至两句概括，必要时按主题分行，避免堆砌日志、单号和提交 hash。'
     f'每条 summary 最多 {WORKSTREAM_SUMMARY_BYTES} UTF-8 字节。无证据写暂无可核实记录，勿虚构。'
 )
 

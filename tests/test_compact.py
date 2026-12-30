@@ -1447,6 +1447,41 @@ class CompactTest(IsolatedTest):
                     self.assertEqual([r["project"] for r in json.loads(stored)["workstreams"]], expected)
                     self.assertEqual(bool(limited), len(expected) < len(keys))
 
+    def test_http_global_normalizes_workstream_map_and_preference_lines(self):
+        """
+        全局请求明确规范 JSON，非规范回包中的有效主线和画像仍能按近期顺序落库。
+
+        @return 无。
+        """
+        local, con = self.memory()
+        projects = [self.project(con, f"alternate-{i}") for i in range(4)]
+        for i, project in enumerate(projects):
+            self.add(con, local, project, f"合格规则 {i}", at=TICK - i)
+        global_project = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, local, global_project, "偏好一", "偏好二", kind=Kind.PREFERENCE)
+        newest, older, invalid, empty = (project["project_key"] for project in projects)
+
+        with HTTPStub() as server:
+            cfg = self.external(server)
+            server.body = completion({"retirements": [], "brief": {
+                "preferences": ["偏好一", "偏好二"],
+                "workstreams": {older: {"summary": "次新项目主线。"}, newest: "最新项目主线。",
+                                "p_unknown": "未知项目主线。", invalid: 123, empty: ""},
+            }})
+            result = self.run_compact(con, cfg, selected=1, force=True)
+            self.assertEqual((result["provider_calls"], len(server.requests)), (1, 1))
+            prompt = server.requests[0][3]["messages"][0]["content"]
+            self.assertIn(
+                '全局只返回严格 JSON：{"retirements":[],"brief":{"preferences":"文本","workstreams":[{"project":"项目匿名键","summary":"摘要"}]}}；'
+                'preferences 为单个字符串，workstreams 为对象数组（每项固定键 project 与 summary），近期优先。', prompt,
+            )
+        (stored, mode, limited), = self.ws.query("SELECT brief_json,mode,limited FROM briefs WHERE project_id=1")
+        self.assertEqual((mode, limited, result["reasons"], result["filtered_reasons"]),
+                         ("external", 1, {}, {"invalid_workstream": 3}))
+        self.assertEqual(json.loads(stored), {"preferences": "偏好一\n偏好二", "workstreams": [
+            {"project": newest, "summary": "最新项目主线。"}, {"project": older, "summary": "次新项目主线。"},
+        ]})
+
     def test_v031_ac06_b0_01_b1_01_visible_names_are_blocked_only_as_identities(self):
         """
         捕获两种适配器的事实与全局投影，显式命名及引号变体不出包，普通词放行。
