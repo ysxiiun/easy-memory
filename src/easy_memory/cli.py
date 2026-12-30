@@ -19,7 +19,8 @@ from .budget import BudgetManager
 from .compact import compact, fit_report
 from .config import Config, init_home, load_config, managed_path, project_ignored, resolve_home
 from .database import connect_read, connect_write, transaction
-from .diagnostics import compact_sync_error, distill_sync_error, doctor, health_snapshot, record_heartbeat, status
+from .diagnostics import (HEARTBEAT_FILE, compact_sync_error, distill_sync_error, doctor, health_snapshot,
+                          read_heartbeat_snapshot, record_heartbeat, status)
 from .distill import distill
 from .errors import EmemError
 from .facts import add_fact, correct_fact, enabled_projects, forget_fact, register_project
@@ -32,7 +33,7 @@ from .schema import SCHEMA_VERSION, schema_version
 from .search import _explicit_cwd_project, list_projects, recent, resolve_project, search, show, timeline
 from .sources.t3_reader import local_filesystem
 from .sources.t3_sqlite import is_local_project
-from .util import canonical_json, now_ms, parse_time
+from .util import atomic_write, canonical_json, iso_time, now_ms, parse_time
 
 READ_COMMANDS = {"brief", "projects", "recent", "search", "timeline", "show", "status", "budget", "doctor"}
 
@@ -164,6 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
     forget.add_argument("public_id", metavar="PUBLIC_ID")
     commands.add_parser("status", help="查看队列、同步心跳、调度及视图状态")
     commands.add_parser("budget", help="查看日月预算、预占、未知计费及熔断")
+    reset = commands.add_parser("reset-circuit", help="解除模型熔断并清除阶段降级冷却")
+    reset.add_argument("--stage", choices=("distill", "compact"), help="只重置指定阶段；默认重置两阶段")
     commands.add_parser("doctor", help="只读诊断本机能力和当前配置")
     launchd = commands.add_parser("install-launchd", help="预览或显式写入 LaunchAgent；不装载")
     launchd.add_argument("--apply", action="store_true")
@@ -331,6 +334,8 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
     @param now 本次命令的 UTC 毫秒。
     @return 可序列化结果，或 LaunchAgent 的 XML。
     @throws EmemError 命令失败，细节仅包含安全状态。
+    @throws sqlite3.Error 数据库读取、写入或提交失败。
+    @throws OSError 受管文件读写或恢复失败。
     """
     name = args.command
     if name == "init":
@@ -379,7 +384,40 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
     expiry = parse_time(expires, config.tz) if expires is not None else None
     if not config.db.is_file():
         raise EmemError("E_NOT_INITIALIZED")
-    with writer_lock(home), closing(connect_write(config.db, on_migrate=lambda: ensure_l0(config))) as con:
+    with writer_lock(home), closing(connect_write(config.db, on_migrate=lambda: ensure_l0(config),
+                                                   upgrade=name != "reset-circuit")) as con:
+        if name == "reset-circuit":
+            provider = config.distill["provider"]
+            stages = [args.stage] if args.stage is not None else ["distill", "compact"]
+            reset_models = []
+            if provider != "rule_only":
+                models = config.models
+                reset_models = sorted({
+                    model for stage in stages for slot, model in models[stage].items()
+                    if model or (provider == "qoder_cli" and slot == "primary")
+                })
+            previous, marker = read_heartbeat_snapshot(config, strict=True)
+            cleared = 0
+            heartbeat_written = False
+            try:
+                with transaction(con):
+                    if schema_version(con) >= 3:
+                        cleared = con.executemany("DELETE FROM model_fallbacks WHERE stage=?",
+                                                  ((stage,) for stage in stages)).rowcount
+                    reset_at = now_ms()
+                    record_heartbeat(config, circuit_reset_at={f"{provider}:{model}": reset_at for model in reset_models},
+                                     clear_sync_error=True, marker=marker)
+                    heartbeat_written = True
+            except sqlite3.Error:
+                if heartbeat_written:
+                    path = managed_path(home, HEARTBEAT_FILE)
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(path, previous)
+                raise
+            return {"provider": provider, "stages": stages, "reset_models": reset_models,
+                    "cleared_fallbacks": cleared, "reset_at": iso_time(reset_at, config.tz)}
         if name == "sync":
             return sync(con, config, now, limit=args.limit)
         if name == "scan":
@@ -416,14 +454,16 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
         return {**result, "rendered": True}
 
 
-def emit_result(result: dict | bytes, *, as_json: bool, error: bool = False) -> None:
+def emit_result(result: dict | bytes, *, as_json: bool, error: bool = False, command: str | None = None) -> None:
     """
-    写出一个 UTF-8 文档；仅非 JSON 的 plist 预览输出 XML。
+    写出一个 UTF-8 文档；非 JSON 模式下保留 plist 预览和熔断重置文本。
 
     @param result 安全的结果对象或内部生成的 plist 字节。
-    @param as_json 是否要求 JSON 错误和 plist 封装。
+    @param as_json 是否要求机器可读的 JSON 输出。
     @param error 错误写 stderr，其余写 stdout。
+    @param command 成功结果对应的子命令名。
     @return 无。
+    @throws OSError 无法写入结果管道。
     """
     stream = sys.stderr if error else sys.stdout
     if isinstance(result, bytes):
@@ -433,6 +473,10 @@ def emit_result(result: dict | bytes, *, as_json: bool, error: bool = False) -> 
         stages = {k: v for k, v in result.items() if k not in {"ok", "error"}}
         diagnostic = "\n" + canonical_json(stages) if stages else ""
         content = f"{detail['code']}: {detail['message']}{diagnostic}\n".encode()
+    elif command == "reset-circuit" and not as_json:
+        stages = "、".join(result["stages"])
+        content = (f"已重置 {result['provider']} 的熔断（{stages}，共 {len(result['reset_models'])} 个模型），"
+                   f"清除 {result['cleared_fallbacks']} 条降级冷却记录。时间：{result['reset_at']}\n").encode()
     else:
         content = (canonical_json(result) + "\n").encode()
     if hasattr(stream, "buffer"):
@@ -451,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = build_parser().parse_args(argv)
-        emit_result(dispatch(args, resolve_home(args.home), now_ms()), as_json=args.json)
+        emit_result(dispatch(args, resolve_home(args.home), now_ms()), as_json=args.json, command=args.command)
         return 0
     except EmemError as exc:
         error = exc

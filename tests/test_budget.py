@@ -15,7 +15,9 @@ from unittest.mock import patch
 
 from easy_memory.budget import BudgetManager
 from easy_memory.database import connect_read, transaction
-from easy_memory.diagnostics import check_provider, record_heartbeat, status
+from easy_memory.diagnostics import (
+    MAX_HEARTBEAT_AT, check_provider, circuit_reset_at, read_heartbeat, record_heartbeat, status,
+)
 from easy_memory.distill import distill
 from easy_memory.distillers.base import ProviderError, ProviderResponse
 from easy_memory.models import Usage
@@ -107,6 +109,88 @@ class BudgetTest(IsolatedTest):
             ledger.settle_entry(entry, until + 1, Usage(30, 8))
         self.assertEqual(ledger.circuit_state(until + 1, model=model), {"open": False, "failures": 0, "until": None})
         self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(4,)])
+
+    def test_reset_circuit_counts_only_new_faults_and_opens_again(self):
+        """
+        验证水位包含等于边界的故障，新故障以结束时刻计数并能再次熔断。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "qoder_cli"})
+        ledger = BudgetManager(con, cfg)
+        model, reset_at = "fixture", AT + 3
+        with transaction(con):
+            for i in range(3):
+                entry, reason = ledger.reserve(job(con, i), AT + i, 30, 8, model=model)
+                self.assertIsNone(reason)
+                ledger.settle_entry(entry, AT + i + 1, None, "E_PROVIDER_TIMEOUT")
+        self.assertTrue(ledger.circuit_state(reset_at, model=model)["open"])
+        record_heartbeat(cfg, circuit_reset_at={"qoder_cli:fixture": reset_at})
+        self.assertEqual(ledger.circuit_state(reset_at, model=model), {"open": False, "failures": 0, "until": None})
+        with transaction(con):
+            for i, error in enumerate(("E_PROVIDER_HTTP", "E_PROVIDER_RESPONSE", "E_PROVIDER_TIMEOUT")):
+                started = reset_at + i
+                entry, reason = ledger.reserve(job(con, i + 3), started, 30, 8, model=model)
+                self.assertIsNone(reason)
+                ledger.settle_entry(entry, started + 1, None, error)
+                circuit = ledger.circuit_state(started + 1, model=model)
+                self.assertEqual((circuit["open"], circuit["failures"]), (i == 2, i + 1))
+        self.assertEqual(ledger.circuit_state(reset_at + 4, model=model)["until"], "2026-01-01T01:00:00.006+00:00")
+        self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger WHERE state='unknown'"), [(6,)])
+
+    def test_circuit_reset_reader_ignores_invalid_entries(self):
+        """
+        验证坏水位不会污染合法记录，兼容空默认模型、带冒号的标识和时间上下界。
+
+        @return 无。
+        """
+        cfg, _ = self.memory()
+        path = cfg.home / "run/health.json"
+        valid = {"qoder_cli:": 0, "openai_compatible:ft:模型": MAX_HEARTBEAT_AT}
+        bad = {"qoder_cli:bool": True, "qoder_cli:string": str(AT), "qoder_cli:negative": -1,
+               "qoder_cli:future": MAX_HEARTBEAT_AT + 1, "qoder_cli:array": [], "qoder_cli:bad\ud800": AT,
+               "missing-separator": AT, ":model": AT, "openai_compatible:": AT,
+               "qoder_cli:" + "a" * 1024: AT}
+        path.write_text(json.dumps({"last_sync_at": AT, "circuit_reset_at": {**valid, **bad}}), encoding="utf-8")
+        self.assertEqual(read_heartbeat(cfg), {"last_sync_at": AT, "circuit_reset_at": valid})
+        self.assertEqual(circuit_reset_at(cfg, "qoder_cli", ""), 0)
+        self.assertEqual(circuit_reset_at(cfg, "openai_compatible", "ft:模型"), MAX_HEARTBEAT_AT)
+        self.assertIsNone(circuit_reset_at(cfg, "qoder_cli", "bool"))
+        for malformed in ("true", "[]", "{"):
+            with self.subTest(malformed=malformed):
+                path.write_text(malformed, encoding="utf-8")
+                self.assertEqual(read_heartbeat(cfg), {})
+        path.write_text(json.dumps({"last_sync_at": AT, "circuit_reset_at": []}), encoding="utf-8")
+        self.assertEqual(read_heartbeat(cfg), {"last_sync_at": AT})
+
+    def test_heartbeat_preserves_and_bounds_reset_history(self):
+        """
+        验证读取和合并均裁剪水位条数，长键也不让落盘结果超出读取上限。
+
+        @return 无。
+        """
+        cfg, _ = self.memory()
+        path = cfg.home / "run/health.json"
+        resets = {f"qoder_cli:model-{i}": AT + i for i in range(70)}
+        path.write_text(json.dumps({"last_sync_at": AT, "circuit_reset_at": resets}), encoding="utf-8")
+        self.assertGreater(path.stat().st_size, 2048)
+        retained = {f"qoder_cli:model-{i}": AT + i for i in range(6, 70)}
+        self.assertEqual(read_heartbeat(cfg)["circuit_reset_at"], retained)
+        record_heartbeat(cfg, scan_at=AT - 1, sync_at=AT, sync_error="E_PROVIDER_TIMEOUT")
+        record_heartbeat(cfg, progress_at=AT + 1, circuit_reset_at={"qoder_cli:next": AT + 70})
+        retained.pop("qoder_cli:model-6")
+        retained["qoder_cli:next"] = AT + 70
+        self.assertEqual(read_heartbeat(cfg)["circuit_reset_at"], retained)
+
+        long_keys = {f"qoder_cli:{'模型' * 40}-{i}": AT + 100 + i for i in range(48)}
+        record_heartbeat(cfg, circuit_reset_at=long_keys, clear_sync_error=True)
+        marker = read_heartbeat(cfg)
+        capped = marker.pop("circuit_reset_at")
+        self.assertEqual(marker, {"last_scan_at": AT - 1, "last_sync_at": AT, "sync_progress_at": AT + 1})
+        self.assertLessEqual(path.stat().st_size, 8192)
+        self.assertEqual(capped[f"qoder_cli:{'模型' * 40}-47"], AT + 147)
+        self.assertNotIn("qoder_cli:model-69", capped)
+        self.assertLess(len(capped), len(long_keys))
 
     def test_candidate_rejections_reset_provider_failure_streak(self):
         """

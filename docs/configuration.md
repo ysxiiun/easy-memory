@@ -59,4 +59,8 @@ Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 
 
 同一供应商及模型默认连续三次 `E_PROVIDER_*` 故障会触发熔断，`cooldown_seconds` 默认 `3600`，已有显式 `21600` 保留。配置了备选时，首选调用发生 `E_PROVIDER_*` 后当次最多切换一次，并立即开始本阶段冷却；首选已熔断且备选可用时，直接用备选并沿用首选原熔断截止时间。冷却到期后由下一次合格真实任务复探首选，不单独发试探请求。修改当前供应商、首选或备选会使不匹配的冷却状态立即失效。
 
+修复超时、网络或登录问题后，经用户明确授权，可执行 `emem --json reset-circuit`，或用 `--stage distill`（蒸馏）/ `--stage compact`（归并）指定阶段。默认重置两个阶段。命令清除所选阶段的降级冷却，并在 `run/health.json` 为当前供应商下所选阶段的首选和非空备选写入重置水位；`qoder_cli` 的空首选也纳入。熔断按供应商和模型共享，两个阶段使用同一模型时，指定阶段也会解除该共享模型的熔断，但不会清另一阶段的降级记录。`rule_only` 不写入模型水位。
+
+重置只让结束时间（无结束时间时为开始时间）不晚于水位的历史故障退出连续计数；新故障仍按 `failure_threshold` 重新累计。命令清除已有 `sync_error`，不更新上次采集、同步完成或进度时间，也不改账本、日月预算、重发限制、事实或简报，不迁移数据库，不调用模型。回执含 `provider`、`stages`、`reset_models`、`cleared_fallbacks` 和带展示时区的 `reset_at`。随后用 `emem --json status` 核验本地状态；其他阶段告警或陈旧心跳仍可能保留，重置不代表真实调用已恢复。
+
 账本用 `FILTERED:键=数量` 记录逐条过滤或裁剪，用 `E_CANDIDATE_INVALID:子原因` 记录整份候选失败；两者都不计入供应商故障，也不触发切换。`emem budget` 显示用量、预占、未知计费和余额；`emem --json status` 显示 `models`、`model_fallbacks` 和 `health_warning`，`brief` 也持续提示阶段降级。`emem doctor` 只做静态检查。安全降级成功时 CLI 仍退出 `0`；`reasons` 反映任务级原因，`filtered_reasons` 单独统计过滤和裁剪。

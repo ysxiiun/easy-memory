@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .briefs import brief_status
 from .budget import BudgetManager
-from .config import Config, managed_path
+from .config import PROVIDERS, Config, managed_path
 from .database import check_features
 from .distillers import make_distiller
 from .distillers.base import ProviderError
@@ -30,45 +30,124 @@ from .util import DAY_MS, atomic_write, canonical_json, clip_bytes, iso_time
 
 HEARTBEAT_FILE = "run/health.json"
 MAX_HEARTBEAT_AT = 253402214399999
+MAX_HEARTBEAT_BYTES = 8192
+MAX_CIRCUIT_RESETS = 64
+MAX_CIRCUIT_RESET_KEY_BYTES = 512
 WARNINGS = {"never_synced": "未同步", "stale": "同步心跳超时", "degraded": "同步异常", "circuit_open": "外部模型熔断"}
 
 
-def read_heartbeat(config: Config) -> dict:
+def _valid_circuit_resets(raw: object) -> list[tuple[str, int]]:
     """
-    读取小型原子心跳文件，损坏或缺失时不伪装成健康。
+    过滤损坏水位，按时间从新到旧排序；只允许 Qoder 的默认模型使用空标识。
 
-    @param config 当前 Home 和时区。
-    @return 仅含已读到的心跳字段，通常为空或由后台命令保存。
+    @param raw 心跳或待合并更新中的原始字段。
+    @return 合法的供应商与模型键、UTC 毫秒水位列表。
+    """
+    if type(raw) is not dict:
+        return []
+    valid = []
+    for key, at in raw.items():
+        if (type(key) is not str or len(key) > MAX_CIRCUIT_RESET_KEY_BYTES
+                or type(at) is not int or not 0 <= at <= MAX_HEARTBEAT_AT):
+            continue
+        provider, sep, model = key.partition(":")
+        if (not sep or provider not in PROVIDERS or provider == "rule_only" or "\x00" in model
+                or (not model and provider != "qoder_cli") or model != model.strip()):
+            continue
+        try:
+            if len(canonical_json(key).encode()) <= MAX_CIRCUIT_RESET_KEY_BYTES:
+                valid.append((key, at))
+        except UnicodeError:
+            continue
+    return sorted(valid, key=lambda item: item[1], reverse=True)
+
+
+def _reject_json_constant(text: str) -> None:
+    """
+    拒绝标准 JSON 不允许的非有限数值字面量。
+
+    @param text JSON 解码器识别出的 NaN 或无穷大。
+    @return 无，此解析分支始终失败。
+    @throws ValueError 非标准数值字面量。
+    """
+    raise ValueError(text)
+
+
+def read_heartbeat_snapshot(config: Config, *, strict: bool) -> tuple[bytes | None, dict]:
+    """
+    从同一次有界读取取得原始字节及已校验字段；严格模式仅在文件缺失时返回空状态。
+
+    @param config 当前运行目录。
+    @param strict 是否拒绝不可读取或不是有效 JSON 对象的文件。
+    @return 原始字节及心跳字段；没有可用文件时为 None 和空字典。
+    @throws EmemError 严格模式下无法安全读取或解析现存的心跳文件。
     """
     try:
         with managed_path(config.home, HEARTBEAT_FILE).open("rb") as stream:
-            payload = json.loads(stream.read(2048))
+            raw = stream.read(MAX_HEARTBEAT_BYTES + int(strict))
+        if len(raw) > MAX_HEARTBEAT_BYTES:
+            raise ValueError
+        payload = json.loads(raw, parse_constant=_reject_json_constant if strict else None)
         if type(payload) is not dict:
-            return {}
+            raise ValueError
         marker = {k: payload[k] for k in ("last_scan_at", "last_sync_at", "sync_progress_at")
                   if type(payload.get(k)) is int and 0 <= payload[k] <= MAX_HEARTBEAT_AT}
         error = payload.get("sync_error")
         if type(error) is str and len(error) <= 40:
             marker["sync_error"] = error
-        return marker
-    except (ValueError, OSError, EmemError):
-        return {}
+        resets = _valid_circuit_resets(payload.get("circuit_reset_at"))
+        if resets:
+            marker["circuit_reset_at"] = dict(resets[:MAX_CIRCUIT_RESETS])
+        return raw, marker
+    except FileNotFoundError:
+        return None, {}
+    except (ValueError, OSError, EmemError, RecursionError):
+        if strict:
+            raise EmemError("E_STORAGE") from None
+        return None, {}
+
+
+def read_heartbeat(config: Config) -> dict:
+    """
+    读取小型原子心跳文件，损坏、不可读或缺失时返回空状态。
+
+    @param config 当前运行目录。
+    @return 仅含有效的心跳字段。
+    """
+    return read_heartbeat_snapshot(config, strict=False)[1]
+
+
+def circuit_reset_at(config: Config, provider: str, model: str) -> int | None:
+    """
+    查询实际供应商与模型的重置水位，不写入或修复心跳。
+
+    @param config 当前运行目录配置。
+    @param provider 实际供应商名称。
+    @param model 实际模型标识，Qoder 默认模型为空串。
+    @return 重置水位的 UTC 毫秒；无有效水位时为 None。
+    """
+    return read_heartbeat(config).get("circuit_reset_at", {}).get(f"{provider}:{model}")
 
 
 def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int | None = None,
-                     sync_error: str | None = None, progress_at: int | None = None) -> None:
+                     sync_error: str | None = None, progress_at: int | None = None,
+                     circuit_reset_at: dict[str, int] | None = None, clear_sync_error: bool = False,
+                     marker: dict | None = None) -> None:
     """
-    由持写锁的后台命令原子更新进度，查询和预演绝不调用。
+    由持写锁的命令原子更新心跳和重置水位，查询和预演不会写入。
 
     @param config 当前运行目录。
     @param scan_at 最近一次成功 scan 的 UTC 毫秒。
     @param sync_at 最近一次完成 sync 的 UTC 毫秒，包括受控失败。
     @param sync_error 本轮完成结果的降级原因；仅在写入 sync_at 时更新。
     @param progress_at 同步中途最近一次真实推进的 UTC 毫秒。
+    @param circuit_reset_at 本轮要合并的供应商与模型重置水位。
+    @param clear_sync_error 是否显式清除同步错误，不推进心跳。
+    @param marker 可就地更新的已校验心跳字段；缺省时现读。
     @return 无。
-    @throws EmemError 心跳文件无法保存。
+    @throws EmemError 待合并水位无效或心跳文件无法保存。
     """
-    marker = read_heartbeat(config)
+    marker = read_heartbeat(config) if marker is None else marker
     if scan_at is not None:
         marker["last_scan_at"] = scan_at
     if sync_at is not None:
@@ -80,10 +159,26 @@ def record_heartbeat(config: Config, *, scan_at: int | None = None, sync_at: int
             marker.pop("sync_error", None)
     elif progress_at is not None:
         marker["sync_progress_at"] = progress_at
+    if clear_sync_error:
+        marker.pop("sync_error", None)
+
+    resets = marker.get("circuit_reset_at", {})
+    if circuit_reset_at:
+        updates = _valid_circuit_resets(circuit_reset_at)
+        if len(updates) != len(circuit_reset_at):
+            raise EmemError("E_CONFIG")
+        merged = dict(updates)
+        for key, at in resets.items():
+            merged.setdefault(key, at)
+        resets = marker["circuit_reset_at"] = dict(list(merged.items())[:MAX_CIRCUIT_RESETS])
 
     try:
-        atomic_write(managed_path(config.home, HEARTBEAT_FILE), (canonical_json(marker) + "\n").encode())
-    except (OSError, EmemError):
+        while len(data := (canonical_json(marker) + "\n").encode()) > MAX_HEARTBEAT_BYTES:
+            if not resets:
+                raise EmemError("E_STORAGE")
+            resets.popitem()
+        atomic_write(managed_path(config.home, HEARTBEAT_FILE), data)
+    except (OSError, EmemError, UnicodeError):
         raise EmemError("E_STORAGE") from None
 
 

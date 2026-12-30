@@ -48,7 +48,7 @@ emem --json correct "$FACT_ID" '发布前保留完整检查记录'
 emem --json forget "$NEW_FACT_ID"
 ```
 
-使用本机 T3 采集前，审阅 `config.toml` 中的 `source.path`、`source.local_roots` 和项目排除规则。先用 `emem doctor` 检查能力、用 `emem scan --dry-run` 预览；明确启用后才执行 `emem sync`。新会话须满足默认 20 分钟闲置和至少两次独立稳定观察才入队，首次同步没有立即生成事实是预期行为。旧 v1/v2 运行库仍可查询和预演；`init` 或首次真实数据库写入持锁升级为 Schema v3，保留历史账本、业务数据和配置。
+使用本机 T3 采集前，审阅 `config.toml` 中的 `source.path`、`source.local_roots` 和项目排除规则。先用 `emem doctor` 检查能力、用 `emem scan --dry-run` 预览；明确启用后才执行 `emem sync`。新会话须满足默认 20 分钟闲置和至少两次独立稳定观察才入队，首次同步没有立即生成事实是预期行为。旧 v1/v2 运行库仍可查询和预演。除 `reset-circuit` 外，`init` 或首次真实数据库写入会持锁升级为 Schema v3，保留历史账本、业务数据和配置。
 
 ## 隐私与授权
 
@@ -63,11 +63,14 @@ emem --json forget "$NEW_FACT_ID"
 | 观察、蒸馏、整理和渲染 | `emem scan [--dry-run]`、`emem distill [--dry-run] [--limit N]`、`emem compact [--dry-run] [--force]`、`emem render`、`emem sync [--limit N]` |
 | 查询与事实治理 | `emem brief`、`emem projects`、`emem recent`、`emem search`、`emem timeline`、`emem show`、`emem add`、`emem correct`、`emem forget` |
 | 后台健康与费用 | `emem status`、`emem doctor`、`emem budget` |
+| 主动解除熔断 | `emem --json reset-circuit`，可加 `--stage distill` 或 `--stage compact` |
 | 生成调度配置 | `emem install-launchd` 仅预览，`emem install-launchd --apply` 只写 plist，不会装载 |
 
 `sync` 依次执行 `scan → distill → compact → render` ，在真实任务推进时分段写心跳，整轮结束才更新 `last_sync_at`。整理以新增有效事实计算：满五条，或已有新增且达到 24 小时，才正式刷新；未到门槛时可生成本地临时简报。`compact --dry-run` 只估算，真实 `compact` 需明确授权；`--force` 不绕过隐私或预算。
 
-`brief`、`projects`、`recent` 和 `search` 在后台异常或阶段模型降级时附带 `health_warning`；用 `emem --json status` 核查心跳、调度、熔断及当前 `models`、`model_fallbacks`。备选成功不算同步异常；提醒持续到首选恢复或配置改变。经明确授权换模时，Qoder 先用 `qodercli --list-models` 核对标识，再编辑运行目录的 `config.toml` 中指定槽位，以 `emem --json status` 核验。OpenAI 兼容供应商使用对应端点已经确认的模型标识。
+`brief`、`projects`、`recent` 和 `search` 在后台异常或阶段模型降级时附带 `health_warning`；用 `emem --json status` 核查心跳、调度、熔断及当前 `models`、`model_fallbacks`。备选成功不算同步异常；降级提醒持续到首选恢复、配置改变或主动清除冷却。经明确授权换模时，Qoder 先用 `qodercli --list-models` 核对标识，再编辑运行目录的 `config.toml` 中指定槽位，以 `emem --json status` 核验。OpenAI 兼容供应商使用对应端点已经确认的模型标识。
+
+修复超时、网络或登录问题后，经用户明确授权可运行 `emem --json reset-circuit` 解除当前模型熔断、清除阶段降级冷却及旧同步错误，再用 `emem --json status` 核验。默认处理蒸馏和归并，可用 `--stage` 限定为其中一个阶段；共享模型的熔断会一并解除，但未选阶段的降级记录保留。重置不会调用模型、触发同步或修改账本及日月额度；后续故障仍会重新累计。
 
 v0.3.2 仍默认 `rule_only`。启用外部模式后，蒸馏与归并可分别配置首选和备选，共用日月预算；默认冷却及熔断窗口为一小时，已有显式 TOML 值不自动改写。`doctor` 不调用模型，`budget` 区分已结算与未知计费。`distill` 和 `compact` 的 `filtered_reasons` 单独统计，单条过滤和裁剪不触发模型切换。源库暂不可读时不推进失败批次游标，本轮整理不外发；普通渲染失败保留已提交的记录，可在修复路径或权限后重跑 `render`。
 

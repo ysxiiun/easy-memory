@@ -5,19 +5,24 @@
 @author Easy Coding With Qoder
 """
 
+import os
 import secrets
+import sqlite3
 import time
+from contextlib import closing
 from unittest.mock import patch
 
 from easy_memory.budget import BudgetManager
+from easy_memory.config import init_home
 from easy_memory.database import transaction
-from easy_memory.diagnostics import doctor, record_heartbeat, status
+from easy_memory.diagnostics import doctor, read_heartbeat, record_heartbeat, status
 from easy_memory.facts import add_fact, register_project
-from easy_memory.models import Kind, ProjectRef
+from easy_memory.models import Kind, ProjectRef, Usage
+from easy_memory.schema import MIGRATIONS
 from easy_memory.search import list_projects, recent, search
 from easy_memory.util import canonical_json, now_ms
 from tests.fixtures.http_stub import HTTPStub
-from tests.support import AT, IsolatedTest
+from tests.support import AT, IsolatedTest, file_stamp, t3_time
 from tests.test_budget import job
 
 
@@ -174,19 +179,21 @@ class CliTest(IsolatedTest):
 
     def test_help_validation_and_uninitialized_commands_never_create_home(self):
         """
-        枚举 19 个实际命令帮助并检查未初始化、错误参数和 stderr。
+        枚举实际命令帮助并检查未初始化、错误参数和 stderr。
 
         @return 无。
         """
         w = self.ws
         commands = ("init", "scan", "distill", "compact", "render", "sync", "brief", "projects", "recent", "search",
-                    "timeline", "show", "add", "correct", "forget", "status", "budget", "doctor", "install-launchd")
+                    "timeline", "show", "add", "correct", "forget", "status", "budget", "reset-circuit", "doctor",
+                    "install-launchd")
         help_out = w.call("--help", as_json=False)[1].decode()
         self.assertIn("{" + ",".join(commands) + "}", help_out)
         for command in commands:
             self.assertIn("usage: emem", w.call(command, "--help", as_json=False)[1].decode())
         self.assertIn(b"emem 0.3.2", w.call("--version", as_json=False)[1])
-        for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "render", "install-launchd"):
+        for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "reset-circuit",
+                        "render", "install-launchd"):
             self.assertEqual(w.call(command, expected=3)[0]["error"]["code"], "E_NOT_INITIALIZED")
         sentinel = secrets.token_hex(14)
         for args in (("search", "发布", "-k", "21"), ("sync", "--limit", "0"), ("distill", "--limit", "1001"),
@@ -196,7 +203,7 @@ class CliTest(IsolatedTest):
                      ("recent", "--project", "global", "--cwd", str(w.project)),
                      ("brief", "--global", "--project", "global"),
                      ("compact", "--global", "--cwd", str(w.project)),
-                     ("brief", "--force"), ("brief", "--dry-run"),
+                     ("brief", "--force"), ("brief", "--dry-run"), ("reset-circuit", "--stage", sentinel),
                      ("add", "测试", "--global", "--project", "p_fixture"), ("not-a-command-" + sentinel,)):
             result, raw = w.call(*args, expected=2)
             self.assertEqual(result["error"]["code"], "E_USAGE")
@@ -545,6 +552,280 @@ class CliTest(IsolatedTest):
             self.assertEqual(result["model_fallbacks"], [{"stage": "distill", "provider": "openai_compatible",
                              "primary_model": "A", "fallback_model": "B", "error_code": "circuit_open",
                              "failed_at": ended, "retry_after": ended + 3_600_000}])
+
+    def record_circuit_failures(self, ledger: BudgetManager, at: int, *models: str) -> None:
+        """
+        仅通过真实预算方法为各模型记录三次合成故障，混合已结算与未知用量。
+
+        @param ledger 合成运行库的预算管理器。
+        @param at 失败结束的 UTC 毫秒。
+        @param models 各自应达到熔断阈值的实际模型名。
+        @return 无。
+        """
+        con = ledger.con
+        with transaction(con):
+            for position, model in enumerate(models):
+                for i in range(3):
+                    entry, reason = ledger.reserve(job(con, 3 * position + i), at, 10, 3, model=model)
+                    self.assertIsNone(reason)
+                    ledger.settle_entry(entry, at, Usage(8, 2) if i == 0 else None, "E_PROVIDER_TIMEOUT")
+
+    def test_reset_circuit_clears_cooldowns_and_error_without_touching_budget(self):
+        """
+        验证真实 CLI 立即解除两阶段熔断，查询不写回且历史账本和简报不变。
+
+        @return 无。
+        """
+        w = self.ws
+        _, con = self.memory()
+        w.call("add", "发布必须先复核测试报告。", "--kind", "rule", "--global")
+        w.call("compact", "--force", "--global")
+        with HTTPStub() as server:
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "distill_model": "primary", "distill_fallback_model": "backup",
+                "compact_fallback_model": "backup"}}, budget={"daily_cost_micro_cny": 1000,
+                "input_micro_cny_per_million_tokens": 1_000_000, "output_micro_cny_per_million_tokens": 2_000_000})
+            ledger = BudgetManager(con, cfg)
+            at = now_ms()
+            self.record_circuit_failures(ledger, at, "primary", "backup")
+            with transaction(con):
+                ledger.record_fallback("distill", "E_PROVIDER_TIMEOUT", at)
+                ledger.record_fallback("compact", "E_PROVIDER_TIMEOUT", at)
+            record_heartbeat(cfg, scan_at=at - 1, sync_at=at, sync_error="E_PROVIDER_TIMEOUT")
+            record_heartbeat(cfg, progress_at=at)
+            before_status = w.call("status")[0]
+            before_brief = w.call("brief", "--global")[0]
+            self.assertTrue(before_status["circuit"]["open"])
+            self.assertEqual(before_status["sync"]["error"], "E_PROVIDER_TIMEOUT")
+            self.assertEqual(before_brief.pop("health_warning")["code"], "circuit_open")
+            self.assertEqual(len(before_brief.pop("model_fallbacks")), 2)
+            ledger_rows = w.query("SELECT * FROM usage_ledger ORDER BY id")
+            budget = ledger.summarize(at)
+            for period in ("day", "month"):
+                self.assertEqual((budget[period]["calls"], budget[period]["unknown_calls"], budget[period]["micro_cny"]),
+                                 (6, 4, 88))
+            facts = w.query("SELECT * FROM facts ORDER BY id")
+            briefs = w.query("SELECT * FROM briefs ORDER BY project_id")
+            before_files = dict(w.snapshot()[1])
+            before_files.pop("run/health.json")
+
+            earliest = now_ms()
+            reset = w.call("reset-circuit")[0]
+            marker = read_heartbeat(cfg)
+            watermark = marker["circuit_reset_at"]["openai_compatible:primary"]
+            self.assertLessEqual(earliest, watermark)
+            self.assertLessEqual(watermark, now_ms())
+            self.assertEqual(reset, {"provider": "openai_compatible", "stages": ["distill", "compact"],
+                "reset_models": ["backup", "primary"], "cleared_fallbacks": 2,
+                "reset_at": t3_time(watermark).replace("Z", "+00:00")})
+            self.assertEqual(marker, {"last_scan_at": at - 1, "last_sync_at": at, "sync_progress_at": at,
+                "circuit_reset_at": {"openai_compatible:primary": watermark, "openai_compatible:backup": watermark}})
+            self.assertEqual(w.query("SELECT * FROM model_fallbacks"), [])
+            self.assertEqual(w.query("SELECT * FROM usage_ledger ORDER BY id"), ledger_rows)
+            for period in ("day", "month"):
+                self.assertEqual(ledger.summarize(at)[period], budget[period])
+            self.assertEqual(w.query("SELECT * FROM facts ORDER BY id"), facts)
+            self.assertEqual(w.query("SELECT * FROM briefs ORDER BY project_id"), briefs)
+            self.assertEqual({p: data for p, data in w.snapshot()[1] if p != "run/health.json"}, before_files)
+
+            snapshot = w.snapshot()
+            files = (w.db, w.home / "run/health.json")
+            stamps = [file_stamp(path) for path in files]
+            result = w.call("status")[0]
+            self.assertEqual(result["circuit"], {"open": False, "failures": 0, "until": None})
+            self.assertEqual((result["sync"]["state"], result["sync"]["error"], result["health_warning"]),
+                             ("healthy", None, None))
+            brief = w.call("brief", "--global")[0]
+            self.assertEqual(brief.pop("model_fallbacks"), [])
+            self.assertEqual(brief, before_brief)
+            self.assertEqual(w.snapshot(), snapshot)
+            self.assertEqual([file_stamp(path) for path in files], stamps)
+            self.assertEqual(server.requests, [])
+
+    def test_reset_circuit_compact_does_not_reset_distill_models(self):
+        """
+        两阶段模型不相同时，归并重置不影响蒸馏熔断及蒸馏降级冷却。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "openai_compatible", "openai_compatible": {
+            "base_url": "http://127.0.0.1:1/v1", "distill_model": "A", "distill_fallback_model": "B",
+            "compact_model": "C", "compact_fallback_model": "D"}})
+        at = now_ms()
+        ledger = BudgetManager(con, cfg)
+        self.record_circuit_failures(ledger, at, "A", "B", "C", "D")
+        with transaction(con):
+            ledger.record_fallback("distill", "E_PROVIDER_TIMEOUT", at)
+            ledger.record_fallback("compact", "E_PROVIDER_TIMEOUT", at)
+        record_heartbeat(cfg, sync_at=at, sync_error="E_PROVIDER_TIMEOUT")
+        prior = w.query("SELECT * FROM model_fallbacks WHERE stage='distill'")
+        self.assertEqual(ledger.select_model("compact", at).model, "D")
+        result = w.call("reset-circuit", "--stage", "compact")[0]
+        self.assertEqual((result["stages"], result["reset_models"], result["cleared_fallbacks"]), (["compact"], ["C", "D"], 1))
+        self.assertEqual(w.query("SELECT * FROM model_fallbacks"), prior)
+        for model in ("A", "B", "C", "D"):
+            circuit = ledger.circuit_state(at, model=model)
+            self.assertEqual((circuit["open"], circuit["failures"]), (True, 3) if model in {"A", "B"} else (False, 0))
+        self.assertEqual(ledger.select_model("compact", at).model, "C")
+        current = w.call("status")[0]
+        self.assertEqual(current["health_warning"]["code"], "circuit_open")
+        self.assertIsNone(current["sync"]["error"])
+        self.assertEqual([row["stage"] for row in current["model_fallbacks"]], ["distill"])
+
+    def test_reset_circuit_default_qoder_and_rule_only(self):
+        """
+        空 Qoder 首选仍可解除熔断；本地规则模式不增加任何模型水位。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "qoder_cli", "qoder_cli": {
+            "executable": str(w.root / "missing-executable")}})
+        ledger = BudgetManager(con, cfg)
+        at = now_ms()
+        self.record_circuit_failures(ledger, at, "")
+        self.assertTrue(ledger.circuit_state(at, model="")["open"])
+        self.assertEqual(w.call("reset-circuit")[0]["reset_models"], [""])
+        self.assertFalse(ledger.circuit_state(at, model="")["open"])
+        marker = read_heartbeat(cfg)
+        self.assertIn("qoder_cli:", marker["circuit_reset_at"])
+        cfg = w.configure()
+        result = w.call("reset-circuit", "--stage", "distill")[0]
+        self.assertEqual((result["provider"], result["reset_models"], result["cleared_fallbacks"]), ("rule_only", [], 0))
+        self.assertEqual(read_heartbeat(cfg), marker)
+        text = w.call("reset-circuit", "--stage", "compact", as_json=False)[1].decode()
+        self.assertIn("已重置 rule_only 的熔断（compact，共 0 个模型），清除 0 条降级冷却记录。", text)
+
+    def test_reset_circuit_does_not_migrate_legacy_database(self):
+        """
+        旧库也遵守水位，不建降级表、不迁移账本或改写 L0。
+
+        @return 无。
+        """
+        w = self.ws
+        init_home(w.home)
+        cfg = w.configure(distill={"provider": "qoder_cli", "qoder_cli": {
+            "model": "legacy", "executable": str(w.root / "missing-executable")}})
+        with closing(sqlite3.connect(w.db, isolation_level=None)) as con:
+            con.row_factory = sqlite3.Row
+            con.executescript(MIGRATIONS[1])
+            at = now_ms()
+            ledger = BudgetManager(con, cfg)
+            self.record_circuit_failures(ledger, at, "legacy")
+            self.assertTrue(ledger.circuit_state(at, model="legacy")["open"])
+            before = w.snapshot()[0]
+            self.assertEqual(w.call("reset-circuit")[0]["cleared_fallbacks"], 0)
+            self.assertEqual(w.snapshot()[0], before)
+            self.assertFalse(ledger.circuit_state(at, model="legacy")["open"])
+            self.assertFalse((w.home / "rules/L0.md").exists())
+
+    def test_reset_circuit_rolls_back_cooldown_delete_on_heartbeat_failure(self):
+        """
+        健康文件不能安全写入时，命令报错并保留原冷却及其余文件。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "qoder_cli", "qoder_cli": {"distill_fallback_model": "backup"}})
+        with transaction(con):
+            BudgetManager(con, cfg).record_fallback("distill", "E_PROVIDER_TIMEOUT", now_ms())
+        target = w.root / "heartbeat-sentinel.json"
+        target.write_text('{"sync_error":"E_PROVIDER_TIMEOUT"}\n', encoding="utf-8")
+        (w.home / "run/health.json").symlink_to(target)
+        before = w.snapshot()
+        self.assertEqual(w.call("reset-circuit", expected=3)[0]["error"]["code"], "E_STORAGE")
+        self.assertEqual(w.snapshot(), before)
+
+    def test_reset_circuit_refuses_unreadable_heartbeat_without_overwriting(self):
+        """
+        父目录可写但心跳不可读时，失败前后保留原字节、权限和冷却状态。
+
+        @return 无。
+        """
+        if os.geteuid() == 0:
+            self.skipTest("root 会绕过普通文件读权限限制")
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "qoder_cli", "qoder_cli": {"distill_fallback_model": "backup"}})
+        at = now_ms()
+        with transaction(con):
+            BudgetManager(con, cfg).record_fallback("distill", "E_PROVIDER_TIMEOUT", at)
+        record_heartbeat(cfg, scan_at=at - 2, sync_at=at - 1, sync_error="E_PROVIDER_TIMEOUT")
+        record_heartbeat(cfg, progress_at=at, circuit_reset_at={"qoder_cli:other": at - 3})
+        path = w.home / "run/health.json"
+        before = w.snapshot()
+        path.chmod(0o200)
+        try:
+            self.assertTrue(os.access(path.parent, os.W_OK))
+            with self.assertRaises(PermissionError):
+                path.read_bytes()
+            self.assertEqual(read_heartbeat(cfg), {})
+            result = w.call("reset-circuit", "--stage", "distill", expected=3)[0]
+            self.assertEqual(result["error"]["code"], "E_STORAGE")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o200)
+        finally:
+            path.chmod(0o600)
+        self.assertEqual(w.snapshot(), before)
+
+    def test_reset_circuit_refuses_invalid_heartbeat_without_overwriting(self):
+        """
+        拒绝无法完整读取的 JSON 与非对象内容，不覆盖文件或清除冷却。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "qoder_cli", "qoder_cli": {"distill_fallback_model": "backup"}})
+        with transaction(con):
+            BudgetManager(con, cfg).record_fallback("distill", "E_PROVIDER_TIMEOUT", now_ms())
+        path = w.home / "run/health.json"
+        for raw in (b"{", b"[]", b'{"unknown":NaN}', b"{}" + b" " * 8191):
+            with self.subTest(size=len(raw), prefix=raw[:16]):
+                path.write_bytes(raw)
+                before = w.snapshot()
+                self.assertEqual(w.call("reset-circuit", expected=3)[0]["error"]["code"], "E_STORAGE")
+                self.assertEqual(w.snapshot(), before)
+
+    def test_reset_circuit_restores_heartbeat_when_sqlite_commit_fails(self):
+        """
+        用延迟外键触发真实提交失败，验证心跳按原字节恢复或回到不存在，熔断与冷却保持原样。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory(distill={"provider": "qoder_cli", "qoder_cli": {
+            "model": "primary", "distill_fallback_model": "backup", "executable": str(w.root / "missing-executable")}})
+        ledger = BudgetManager(con, cfg)
+        at = now_ms()
+        self.record_circuit_failures(ledger, at, "primary", "backup")
+        with transaction(con):
+            ledger.record_fallback("distill", "E_PROVIDER_TIMEOUT", at)
+            con.execute("""
+                CREATE TABLE fixture_commit_guard(stage TEXT NOT NULL REFERENCES model_fallbacks(stage)
+                    DEFERRABLE INITIALLY DEFERRED)
+                """)
+            con.execute("INSERT INTO fixture_commit_guard VALUES('distill')")
+        raw = ("  " + canonical_json({"last_scan_at": at - 2, "last_sync_at": at - 1, "sync_progress_at": at,
+               "sync_error": "E_PROVIDER_TIMEOUT", "circuit_reset_at": {"qoder_cli:other": at - 3},
+               "fixture_extra": "逐字节保留"}) + "\n\n").encode()
+        path = w.home / "run/health.json"
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                if exists:
+                    path.write_bytes(raw)
+                before = w.snapshot()
+                self.assertEqual(w.call("reset-circuit", "--stage", "distill", expected=3)[0]["error"]["code"], "E_STORAGE")
+                self.assertEqual(path.exists(), exists)
+                if exists:
+                    self.assertEqual(path.read_bytes(), raw)
+                observed = w.call("status")[0]
+                self.assertTrue(observed["circuit"]["open"])
+                self.assertEqual(observed["sync"]["error"], "E_PROVIDER_TIMEOUT" if exists else None)
+                self.assertEqual([row["stage"] for row in observed["model_fallbacks"]], ["distill"])
+                self.assertEqual(w.snapshot(), before)
+        with transaction(con):
+            con.execute("DELETE FROM fixture_commit_guard")
+        self.assertEqual(w.call("reset-circuit", "--stage", "distill")[0]["cleared_fallbacks"], 1)
+        self.assertFalse(w.call("status")[0]["circuit"]["open"])
 
     def test_heartbeat_boundary_circuit_and_lightweight_queries(self):
         """

@@ -64,13 +64,14 @@ def connect_read(path: Path) -> sqlite3.Connection:
         raise
 
 
-def connect_write(path: Path, *, initialize: bool = False, on_migrate=None) -> sqlite3.Connection:
+def connect_write(path: Path, *, initialize: bool = False, on_migrate=None, upgrade: bool = True) -> sqlite3.Connection:
     """
-    打开持锁写连接并升级既有库；只有 init 能建库和启用 WAL。
+    打开持锁写连接；仅初始化可建库和启用 WAL，普通写入默认升级旧库。
 
     @param path 当前记忆库绝对路径。
     @param initialize 是否允许初始化以及设置 WAL。
     @param on_migrate 从既有版本成功迁移后可执行的文件同步回调。
+    @param upgrade 普通写入是否允许升级既有库。
     @return 写连接，调用者负责关闭。
     @throws EmemError 未初始化、版本不兼容、迁移失败或无法启用 WAL。
     """
@@ -84,7 +85,7 @@ def connect_write(path: Path, *, initialize: bool = False, on_migrate=None) -> s
             raise EmemError("E_SCHEMA_VERSION")
         if not version and not initialize:
             raise EmemError("E_NOT_INITIALIZED")
-        if version < SCHEMA_VERSION:
+        if version < SCHEMA_VERSION and (initialize or upgrade):
             migrate(con)
             if version and on_migrate is not None:
                 on_migrate()

@@ -90,6 +90,7 @@ class BudgetManager:
         @return 无。
         """
         self.con = con
+        self.config = config
         self.settings = config.budget
         self.tz = config.tz
         self.provider = config.distill["provider"]
@@ -143,21 +144,26 @@ class BudgetManager:
 
     def _circuit(self, now: int, model: str) -> dict:
         """
-        跨阶段读取同一供应商和模型的连续故障，保留整数截止时间供选路使用。
+        跨阶段统计同一供应商和模型在最近重置之后的连续故障。
 
         @param now 当前 UTC 毫秒。
         @param model 实际目标模型。
         @return 熔断标记、连续故障数及 UTC 毫秒截止时间。
         @throws sqlite3.Error 无法读取账本。
         """
+        from .diagnostics import circuit_reset_at
+
         threshold = self.settings["failure_threshold"]
         rows = self.con.execute("""
             SELECT started_at,ended_at,error_code FROM usage_ledger WHERE provider=? AND model=?
             ORDER BY id DESC LIMIT ?
             """, (self.provider, model, threshold)).fetchall() if self.provider != "rule_only" else ()
+        reset_at = circuit_reset_at(self.config, self.provider, model) if rows else None
         consecutive = 0
         for row in rows:
             if not (row["error_code"] or "").startswith("E_PROVIDER_"):
+                break
+            if reset_at is not None and (row["ended_at"] or row["started_at"]) <= reset_at:
                 break
             consecutive += 1
         cutoff = None
