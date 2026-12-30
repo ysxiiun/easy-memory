@@ -14,15 +14,15 @@ from dataclasses import dataclass, replace
 from .config import Config
 from .facts import VALID, enabled_projects
 from .models import (
-    BRIEF_RESPONSE_BYTES, GLOBAL_BRIEF_BYTES, GLOBAL_DISPLAY_BYTES, GLOBAL_PROFILE_BYTES, PROJECT_BRIEF_BYTES,
+    BRIEF_RESPONSE_BYTES, GLOBAL_BRIEF_BYTES, GLOBAL_DISPLAY_BYTES, PROJECT_BRIEF_BYTES,
     PROJECT_ENTRIES, WORKSTREAM_SUMMARY_BYTES, CompactResult, Kind, recency_key,
 )
 from .preprocess import REDACTED, classify_sensitivity, extract_entities
 from .schema import schema_version
 from .util import DAY_MS, canonical_json, clip_bytes, conservative_units, digest, iso_time, normalize_text
 from .validation import (
-    EMPTY_SECTION, PROJECT_SECTIONS, THEME_LINE, THEME_PREFIX, TRANSIENT, evidence_sentences, global_summary_noise,
-    preference_statement, statement_key, summary_sentences,
+    EMPTY_SECTION, PROJECT_SECTIONS, THEME_LINE, THEME_PREFIX, TRANSIENT, global_summary_noise, profile_text,
+    statement_key, summary_sentences,
 )
 
 MIN_NEW_FACTS = 5
@@ -319,7 +319,7 @@ def _priority(row: sqlite3.Row) -> tuple:
 
 def profile_rows(overall: BriefInput, projects: list[BriefInput], *, qualified: dict[int, list[dict]] | None = None) -> list:
     """
-    从原作用域提取长期个人偏好与跨项目规则，显式全局事实优先。
+    以有效真人关联选择长期偏好和跨项目规则，不要求候选复述证据原句。显式全局事实优先。
 
     @param overall 显式全局作用域，不合并各项目的事实基线。
     @param projects 本轮可见的活跃项目。
@@ -346,15 +346,7 @@ def profile_rows(overall: BriefInput, projects: list[BriefInput], *, qualified: 
                 if row["origin"] == "manual" and proof["role"] == "manual" and proof["sid"] is None:
                     rows.append(row)
                     break
-                if proof["role"] != "user" or proof["session_project"] != item.pid:
-                    continue
-                excerpt = proof["excerpt"]
-                if kind == Kind.PREFERENCE:
-                    claim = preference_statement(text, excerpt)
-                else:
-                    key = statement_key(text)
-                    claim = next((s for s in evidence_sentences(excerpt) if statement_key(s) == key), None)
-                if claim and not PROFILE_LOCAL.search(claim) and not TRANSIENT.search(claim):
+                if proof["role"] == "user" and proof["session_project"] == item.pid:
                     rows.append(row)
                     break
 
@@ -362,21 +354,6 @@ def profile_rows(overall: BriefInput, projects: list[BriefInput], *, qualified: 
     for row in sorted(rows, key=lambda f: (f["project_id"] != 1, -f["occurred_at"], f["id"])):
         unique.setdefault((row["kind"], normalize_text(row["body"])), row)
     return list(unique.values())
-
-
-def profile_text(texts) -> tuple[str, bool]:
-    """
-    以本地第一栏预算选取完整长期事实，不截断偏好和规则正文。
-
-    @param texts 已按画像优先级排列的正文。
-    @return 第一栏纯文本及是否因预算省略事实。
-    """
-    lines = []
-    for text in texts:
-        if conservative_units(canonical_json("\n".join([*lines, text]))) > GLOBAL_PROFILE_BYTES:
-            return "\n".join(lines) or EMPTY_SECTION, True
-        lines.append(text)
-    return "\n".join(lines) or EMPTY_SECTION, False
 
 
 def _project_section(row) -> str:
@@ -677,8 +654,9 @@ def local_brief(item: BriefInput, projects: list[BriefInput]) -> CompactResult:
     return fit_global(CompactResult(canonical_json(body), limited=limited), {p.key: p.name for p in projects})
 
 
-def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Config, *,
-                 entries: bool = False, warning: dict | None = None, migration_required: bool = False) -> dict:
+def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Config, *, entries: bool = False,
+                 warning: dict | None = None, model_fallbacks: list[dict] | None = None,
+                 migration_required: bool = False) -> dict:
     """
     生成只读公开结果，固定保留正式正文、项目完整名称与健康提示。
 
@@ -687,8 +665,9 @@ def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Co
     @param config 展示时区。
     @param entries 是否包含默认模式的项目入口。
     @param warning 轻量健康警告，健康时为 None。
-    @param migration_required 是否尚未执行 v2 迁移。
-    @return 计入尾换行仍不超过 32000B 的结果。
+    @param model_fallbacks 与当前配置匹配的阶段降级记录，超长标识只在简报中裁剪。
+    @param migration_required 是否尚未执行提供简报存储的 v2 迁移。
+    @return 计入尾换行仍不超过 40000 字节的结果；项目正文不再裁剪。
     """
     global_scope = item is None or item.pid == 1
     projects = sorted(projects, key=lambda p: recency_key(p.latest, p.key))
@@ -709,6 +688,7 @@ def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Co
         data["migration_required"] = True
     if warning:
         data["health_warning"] = warning
+    data["model_fallbacks"] = model_fallbacks or []
     if entries:
         listing = []
         for p in projects[:PROJECT_ENTRIES]:
@@ -740,6 +720,10 @@ def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Co
         while work and over_budget():
             work.pop()
             data["limited"] = True
+    if model_fallbacks and over_budget():
+        data["model_fallbacks"] = [{**row, "primary_model": clip_bytes(row["primary_model"], 256),
+                                    "fallback_model": clip_bytes(row["fallback_model"], 256)} for row in model_fallbacks]
+        data["model_fallbacks_truncated"] = True
     return data
 
 

@@ -26,11 +26,17 @@ provider = "openai_compatible"
 [distill.openai_compatible]
 base_url = "https://example.invalid/v1"
 model = "example-model"
+distill_model = ""
+distill_fallback_model = ""
+compact_model = ""
+compact_fallback_model = ""
 api_key_env = "EMEM_API_KEY"
 output_limit_field = "max_tokens"
 ```
 
 配置只填环境变量**名**，由启动 `emem` 的受控环境提供对应值；不要写到 TOML、命令行参数、日志或 plist。远端地址必须为 HTTPS；无认证的 HTTP 仅支持明确的 loopback。URL 不得包含用户信息、查询或片段；从配置的 `base_url` 追加 `/chat/completions`，不会丢掉 `/v1`。不跟随重定向，也不使用环境代理。`extra_body` 不能覆盖模型、消息、工具、流式、输出限额或认证字段。
+
+`[distill.qoder_cli]` 与 `[distill.openai_compatible]` 均支持同样的模型键。蒸馏首选用 `distill_model`，留空时用旧 `model`；归并首选用 `compact_model`，留空时继承蒸馏首选。`distill_fallback_model` 和 `compact_fallback_model` 各自独立，留空或与本阶段首选同名表示不切备选。空白值按空处理；模型标识区分大小写，保留全角括号和内部字符。Qoder 首选最终留空时用其默认模型；OpenAI 兼容调用必须有实际目标模型，旧 `model` 可以为空。
 
 ## 限额、金额和故障处理
 
@@ -43,12 +49,14 @@ output_limit_field = "max_tokens"
 
 `[budget]` 中各项日/月限额可独立设为 `0`，表示不设该项硬上限、仍记账；`emem --json budget` 中对应的 `remaining` 为 `null`。默认只启用调用次数上限防止外部蒸馏跑飞，`daily_calls` 和 `monthly_calls` 均可单独设为 `0`。已有 `config.toml` 的显式配置继续生效，不会被自动改写。
 
-Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 可配置为 1–20，每条事实正文最多 800 个 UTF-8 字节。Stage 2 不受这两个条数约束，按完整请求字节装入安全事实、长期画像和匿名项目投影。两阶段均复核敏感内容和来源。全局正文 10,000 字节和项目正文 3,072 字节是输出容量，不提高供应商的默认输出 token 限额。`compact --dry-run` 只按快照估算，不重读来源、不预占也不发请求。
+Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 可配置为 1–20，单条清洗后事实正文最多 1,200 个 UTF-8 字节。外发摘录仍最多 1,024 字节，本地规则使用完整清洁摘录。Stage 2 按实际请求字节装入安全事实、长期画像和匿名项目投影，不受 Stage 1 的条数约束。项目四栏 20,000 字节、全局正文 10,000 字节是存储上限，不等于供应商的输出 token 限额。`compact --dry-run` 只按快照估算，不重读来源、不预占也不发请求。
 
-外部调用默认 `max_input_tokens = 12000`、`max_output_tokens = 2048`，仍受响应字节和超时限制。调用前以清洗后完整请求的 UTF-8 字节作为保守输入估算，按输出上限预占。启用的日、月限额按已结算实际用量与在途或未知计费的预占计算余额；若本次预占超过任一剩余额度，则以 `budget_exhausted` 降级为本地规则。
+外部调用默认 `max_input_tokens = 48000`、`max_output_tokens = 8192`、`max_response_bytes = 262144`。已有 TOML 如果明确设置了 `12000` / `2048`，升级后仍使用原值；只有新初始化或缺失的键才采用新默认值。调用前按实际序列化请求的 UTF-8 字节保守计算输入，按输出上限预占。日、月限额按已结算实际用量与在途或未知计费的预占计算余额；若本次预占超过任一剩余额度，则以 `budget_exhausted` 降级为本地规则。
 
-两个阶段共用日/月额度和同供应商、同模型的熔断记录。供应商能确认的用量按实际值结算，即使返回后发现来源或授权变化，也保留账目、不提交过期正文。实际 token 高于预占时全量入账，`overrun_calls` 仅作观测。中断遗留的整理预占会转为未知计费；同作用域、同实发输入不自动补发，`--force` 也不能绕过。真实账单以供应商为准。
+两个阶段和全部模型共用日月额度；故障序列只在相同供应商、相同模型的调用之间共享。供应商能确认的用量按实际值结算，即使发现来源或授权变化，也保留账目、不提交过期正文。实际 token 高于预占时全量入账，`overrun_calls` 仅作观测。在途预占阻断所有模型对同一任务、重叠证据或同一整理输入的重发；中断后未知计费只阻断同一供应商和模型，仍全额消耗预算。备选或新模型重发须独立通过额度和安全复核，可能发生两笔费用。`--force` 不能绕过这些限制；真实账单以供应商为准。
 
 需要金额硬限制时，填写 `daily_cost_micro_cny` 或 `monthly_cost_micro_cny`，且必须配置正数 `input_micro_cny_per_million_tokens`、`output_micro_cny_per_million_tokens`。`1 CNY = 1,000,000 微元`；价格字段单位是每百万 token 的微元，计量会向上取整。价格不足时不会发请求。
 
-同一供应商及模型连续三次 `E_PROVIDER_*` 调用故障会触发六小时持久熔断。`E_CANDIDATE_INVALID` 仍记账，但会打断连续故障，不触发熔断。`emem budget` 显示实际用量、预占、未知计费和余额；`emem status` 显示熔断及降级原因，`brief` 还会显示当前正文的 `mode` 与 `fallback_reason`。`emem doctor` 只检查静态条件，不发试探请求。安全降级成功时 CLI 仍退出 `0`，查看 `fallback` 和 `reasons` 可区分本地降级与外部成功。
+同一供应商及模型默认连续三次 `E_PROVIDER_*` 故障会触发熔断，`cooldown_seconds` 默认 `3600`，已有显式 `21600` 保留。配置了备选时，首选调用发生 `E_PROVIDER_*` 后当次最多切换一次，并立即开始本阶段冷却；首选已熔断且备选可用时，直接用备选并沿用首选原熔断截止时间。冷却到期后由下一次合格真实任务复探首选，不单独发试探请求。修改当前供应商、首选或备选会使不匹配的冷却状态立即失效。
+
+账本用 `FILTERED:键=数量` 记录逐条过滤或裁剪，用 `E_CANDIDATE_INVALID:子原因` 记录整份候选失败；两者都不计入供应商故障，也不触发切换。`emem budget` 显示用量、预占、未知计费和余额；`emem --json status` 显示 `models`、`model_fallbacks` 和 `health_warning`，`brief` 也持续提示阶段降级。`emem doctor` 只做静态检查。安全降级成功时 CLI 仍退出 `0`；`reasons` 反映任务级原因，`filtered_reasons` 单独统计过滤和裁剪。

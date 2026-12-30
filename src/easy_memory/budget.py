@@ -5,11 +5,15 @@
 @author Easy Coding With Qoder
 """
 
+import sqlite3
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .config import Config
 from .database import transaction
 from .models import Usage
+from .schema import schema_version
 from .util import as_datetime, iso_time
 
 METRICS = ("calls", "input_tokens", "output_tokens", "micro_cny")
@@ -40,6 +44,7 @@ def recover_interrupted_calls(con, now: int) -> None:
     @param con 未开启事务的记忆库写连接。
     @param now 发现中断的 UTC 毫秒。
     @return 无。
+    @throws sqlite3.Error 账本或任务状态无法恢复。
     """
     with transaction(con):
         con.execute("""
@@ -49,13 +54,31 @@ def recover_interrupted_calls(con, now: int) -> None:
         con.execute("UPDATE distill_jobs SET state='queued' WHERE state='running'")
 
 
+@dataclass(frozen=True, slots=True)
+class ModelRoute:
+
+    """
+    一次阶段选路的目标、有效熔断状态和可持久化的首选原截止时间。
+
+    @param model 本次实际目标；空字符串可表示 Qoder 默认模型。
+    @param circuit 实际目标的熔断详情，不作为公开响应直接输出。
+    @param primary_cutoff 仅当因已有首选熔断直切备选时有值。
+    @return 不可变的选路结果。
+    """
+
+    model: str
+    circuit: dict
+    primary_cutoff: int | None = None
+
+
 class BudgetManager:
 
     """
-    对给定 SQLite 连接读写预算；调用方负责事务与命令级写锁。
+    共享日月额度，按实际模型判定熔断和防重放；调用方负责写事务及命令锁。
 
-    @since 2026-12-28
-    @author Easy Coding With Qoder
+    @param con 独立记忆库连接。
+    @param config 已验证的预算与阶段模型设置。
+    @return 不自动读写数据库的账本管理器。
     """
 
     def __init__(self, con, config: Config):
@@ -70,7 +93,8 @@ class BudgetManager:
         self.settings = config.budget
         self.tz = config.tz
         self.provider = config.distill["provider"]
-        self.model = config.distill.get(self.provider, {}).get("model", "")
+        self.models = config.models
+        self.cooldown_ms = self.settings["cooldown_seconds"] * 1000
         self.cost_limits_enabled = bool(self.settings["daily_cost_micro_cny"] or self.settings["monthly_cost_micro_cny"])
         self.cost_priced = bool(self.settings["input_micro_cny_per_million_tokens"] and
                                 self.settings["output_micro_cny_per_million_tokens"])
@@ -117,18 +141,20 @@ class BudgetManager:
         used["remaining"] = {k: (max(0, n - used[k]) if n else None) for k, n in limits.items()}
         return used
 
-    def circuit_state(self, now: int) -> dict:
+    def _circuit(self, now: int, model: str) -> dict:
         """
-        以最新连续供应商故障及结束时间判定熔断，候选校验失败中断连续计数。
+        跨阶段读取同一供应商和模型的连续故障，保留整数截止时间供选路使用。
 
         @param now 当前 UTC 毫秒。
-        @return 熔断标记、近期供应商故障次数及恢复时间。
+        @param model 实际目标模型。
+        @return 熔断标记、连续故障数及 UTC 毫秒截止时间。
+        @throws sqlite3.Error 无法读取账本。
         """
         threshold = self.settings["failure_threshold"]
         rows = self.con.execute("""
             SELECT started_at,ended_at,error_code FROM usage_ledger WHERE provider=? AND model=?
             ORDER BY id DESC LIMIT ?
-            """, (self.provider, self.model, threshold)).fetchall() if self.provider != "rule_only" else ()
+            """, (self.provider, model, threshold)).fetchall() if self.provider != "rule_only" else ()
         consecutive = 0
         for row in rows:
             if not (row["error_code"] or "").startswith("E_PROVIDER_"):
@@ -136,9 +162,161 @@ class BudgetManager:
             consecutive += 1
         cutoff = None
         if consecutive >= threshold:
-            cutoff = (rows[0]["ended_at"] or rows[0]["started_at"]) + self.settings["cooldown_seconds"] * 1000
-        return {"open": cutoff is not None and cutoff > now, "failures": consecutive,
-                "until": iso_time(cutoff, self.tz)}
+            latest = rows[0]
+            ended = latest["ended_at"] if latest["ended_at"] is not None else latest["started_at"]
+            cutoff = ended + self.cooldown_ms
+        return {"open": cutoff is not None and now < cutoff, "failures": consecutive, "cutoff_ms": cutoff}
+
+    def _public_circuit(self, circuit: dict) -> dict:
+        """
+        转换内部熔断时间，不改变公开响应的固定键。
+
+        @param circuit 含整数截止时间的内部熔断详情。
+        @return 熔断标记、连续故障数和 ISO 8601 恢复时间。
+        """
+        return {"open": circuit["open"], "failures": circuit["failures"],
+                "until": iso_time(circuit["cutoff_ms"], self.tz)}
+
+    def circuit_state(self, now: int, *, model: str) -> dict:
+        """
+        查询实际目标模型的公开熔断状态，不探测或写入供应商。
+
+        @param now 当前 UTC 毫秒。
+        @param model 实际目标模型。
+        @return 熔断标记、故障数和 ISO 8601 恢复时间。
+        @throws sqlite3.Error 无法读取账本。
+        """
+        return self._public_circuit(self._circuit(now, model))
+
+    def model_fallbacks(self) -> list[dict]:
+        """
+        仅返回与当前阶段槽位匹配的记录；旧库不查新表，也不执行迁移。
+
+        @return 当前有效的阶段记录，包含尚未复探的过期记录。
+        @throws sqlite3.Error 无法读取数据库状态。
+        """
+        if not any(slots["fallback"] for slots in self.models.values()) or schema_version(self.con) < 3:
+            return []
+        return [dict(row) for row in self.con.execute("SELECT * FROM model_fallbacks ORDER BY stage DESC")
+                if row["provider"] == self.provider
+                and row["primary_model"] == self.models[row["stage"]]["primary"]
+                and row["fallback_model"] and row["fallback_model"] == self.models[row["stage"]]["fallback"]]
+
+    def select_model(self, stage: str, now: int, *, fallbacks: list[dict] | None = None) -> ModelRoute:
+        """
+        为实时执行与只读预演选同一路线；活跃冷却期间不会提前探测首选。
+
+        @param stage 蒸馏或整理阶段。
+        @param now 选路时的 UTC 毫秒。
+        @param fallbacks 同快照已读取的有效降级记录，缺省时现查。
+        @return 实际目标及其熔断；不预占也不保存新状态。
+        @throws sqlite3.Error 无法读取账本或降级记录。
+        """
+        slots = self.models[stage]
+        primary, fallback = slots["primary"], slots["fallback"]
+        if fallback:
+            fallbacks = self.model_fallbacks() if fallbacks is None else fallbacks
+            if any(row["stage"] == stage and now < row["retry_after"] for row in fallbacks):
+                return ModelRoute(fallback, self._circuit(now, fallback))
+        circuit = self._circuit(now, primary)
+        if circuit["open"] and fallback:
+            alternative = self._circuit(now, fallback)
+            if not alternative["open"]:
+                return ModelRoute(fallback, alternative, circuit["cutoff_ms"])
+        return ModelRoute(primary, circuit)
+
+    def effective_circuit(self, now: int, *, fallbacks: list[dict] | None = None) -> dict:
+        """
+        只报告实际阻断至少一个阶段的熔断；均可用时保留蒸馏目标的状态口径。
+
+        @param now 当前 UTC 毫秒。
+        @param fallbacks 同快照读取的有效阶段记录，缺省时现查。
+        @return 与单模型相同结构的公开熔断摘要。
+        @throws sqlite3.Error 无法读取账本或降级记录。
+        """
+        fallbacks = self.model_fallbacks() if fallbacks is None else fallbacks
+        circuit = self.select_model("distill", now, fallbacks=fallbacks).circuit
+        if not circuit["open"]:
+            compact = self.select_model("compact", now, fallbacks=fallbacks).circuit
+            if compact["open"]:
+                circuit = compact
+        return self._public_circuit(circuit)
+
+    def prune_fallbacks(self) -> None:
+        """
+        在持锁的短写事务内删除已失配的阶段记录，不影响历史账本。
+
+        @return 无。
+        @throws sqlite3.Error 无法更新阶段状态。
+        """
+        self.con.executemany("""
+            DELETE FROM model_fallbacks WHERE stage=?
+              AND (provider<>? OR primary_model<>? OR fallback_model<>? OR fallback_model='')
+            """, ((stage, self.provider, slots["primary"], slots["fallback"]) for stage, slots in self.models.items()))
+
+    def record_fallback(self, stage: str, error: str, failed_at: int, *, retry_after: int | None = None) -> None:
+        """
+        在预占或首选结算的事务里保存阶段冷却；使用已有熔断截止时不顺延。
+
+        @param stage 蒸馏或整理阶段。
+        @param error 实际供应商故障码或 circuit_open。
+        @param failed_at 首选请求结算或触发熔断的 UTC 毫秒。
+        @param retry_after 已有熔断的截止时间，缺省为本次故障后一个冷却周期。
+        @return 无。
+        @throws sqlite3.Error 无法保存阶段状态。
+        """
+        slots = self.models[stage]
+        self.con.execute("""
+            INSERT INTO model_fallbacks(stage,provider,primary_model,fallback_model,error_code,failed_at,retry_after)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(stage) DO UPDATE SET provider=excluded.provider,
+              primary_model=excluded.primary_model,fallback_model=excluded.fallback_model,error_code=excluded.error_code,
+              failed_at=excluded.failed_at,retry_after=excluded.retry_after
+            """, (stage, self.provider, slots["primary"], slots["fallback"], error, failed_at,
+                  failed_at + self.cooldown_ms if retry_after is None else retry_after))
+
+    def settle_for_fallback(self, stage: str, ledger_id: int, ended_at: int, usage: Usage | None, error: str) -> None:
+        """
+        切换前原子结算首选并开始冷却；阶段状态保存失败时仍尽量保全实际账本。
+
+        @param stage 发生首选故障的阶段。
+        @param ledger_id 首选的预占行，不是蒸馏任务 ID。
+        @param ended_at 首选结束的 UTC 毫秒。
+        @param usage 可核实的用量；为空时保留全额预占。
+        @param error 本次首选实际发生的供应商故障码。
+        @return 无；成功提交后才允许尝试备选。
+        @throws sqlite3.Error 结算或阶段状态事务失败。
+        """
+        try:
+            with transaction(self.con):
+                self.settle_entry(ledger_id, ended_at, usage, error)
+                self.record_fallback(stage, error, ended_at)
+        except sqlite3.Error:
+            with suppress(sqlite3.Error), transaction(self.con):
+                self.settle_entry(ledger_id, ended_at, usage, error)
+            raise
+
+    def record_preempted(self, stage: str, route: ModelRoute) -> None:
+        """
+        预先熔断直切备选时，沿用首选原故障时点及截止时间。
+
+        @param stage 本次预占所属阶段。
+        @param route 已成功为实际目标预占的选路结果。
+        @return 无，非直切路线不写入状态。
+        @throws sqlite3.Error 无法保存阶段状态。
+        """
+        if route.primary_cutoff is not None:
+            self.record_fallback(stage, "circuit_open", route.primary_cutoff - self.cooldown_ms,
+                                 retry_after=route.primary_cutoff)
+
+    def clear_fallback(self, stage: str) -> None:
+        """
+        在首选结果成功提交的同一事务内结束阶段降级。
+
+        @param stage 本次首选成功的阶段。
+        @return 无。
+        @throws sqlite3.Error 无法更新阶段状态。
+        """
+        self.con.execute("DELETE FROM model_fallbacks WHERE stage=?", (stage,))
 
     def _expected(self, input_units: int, output_units: int) -> dict[str, int]:
         """
@@ -168,17 +346,19 @@ class BudgetManager:
                 return "budget_exhausted"
         return None
 
-    def eligibility(self, now: int, input_units: int, output_units: int) -> str | None:
+    def eligibility(self, now: int, input_units: int, output_units: int, *, model: str) -> str | None:
         """
-        依据当前实际账期判定一笔调用能否获得预占。
+        依据实际模型熔断和全局账期判定能否预占，不豁免其他模型的未知用量。
 
         @param now 当前 UTC 毫秒。
         @param input_units 完整输入预占量。
         @param output_units 最大输出预占量。
+        @param model 实际目标模型。
         @return 降级原因，None 代表额度允许。
+        @throws sqlite3.Error 无法读取账本。
         """
         periods = (self._period(now, month=month) for month in (False, True))
-        return self._limit_reason(self._expected(input_units, output_units), self.circuit_state(now), periods)
+        return self._limit_reason(self._expected(input_units, output_units), self._circuit(now, model), periods)
 
     def preview_reservation(self, snapshot: dict, planned: dict[str, int], input_units: int, output_units: int) -> str | None:
         """
@@ -196,147 +376,123 @@ class BudgetManager:
             planned.update(expected)
         return reason
 
-    def replay_blocker(self, job_id: int) -> str | None:
+    def replay_blocker(self, job_id: int, *, model: str) -> str | None:
         """
-        防止重试原任务或通过重新分包发送已经预占且未确认计费的事件版本。
+        预占跨模型互斥；未知用量只阻断同目标，原任务同目标也不能重放已结算请求。
 
         @param job_id 本次准备发出的任务。
-        @return 重复请求的降级原因，或 None。
+        @param model 实际目标模型。
+        @return 同任务或重叠证据的阻断原因，无冲突时为 None。
+        @throws sqlite3.Error 无法读取账本。
         """
-        if self.con.execute("SELECT 1 FROM usage_ledger WHERE job_id=?", (job_id,)).fetchone():
+        if self.con.execute("""
+            SELECT 1 FROM usage_ledger WHERE job_id=? AND (state='reserved' OR (provider=? AND model=?)) LIMIT 1
+            """, (job_id, self.provider, model)).fetchone():
             return "interrupted_request"
         if self.con.execute("""
             SELECT 1 FROM job_events proposed JOIN job_events covered ON covered.event_id=proposed.event_id
               JOIN usage_ledger u ON u.job_id=covered.job_id
-            WHERE proposed.job_id=? AND u.state IN ('reserved','unknown') LIMIT 1
-            """, (job_id,)).fetchone():
+            WHERE proposed.job_id=? AND (u.state='reserved' OR (u.state='unknown' AND u.provider=? AND u.model=?)) LIMIT 1
+            """, (job_id, self.provider, model)).fetchone():
             return "evidence_already_reserved"
         return None
 
-    def reserve(self, job_id: int, now: int, input_units: int, output_units: int) -> str | None:
+    def reserve(self, job_id: int, now: int, input_units: int, output_units: int,
+                *, model: str) -> tuple[int | None, str | None]:
         """
-        在领取任务的短事务内逐个校验并写入唯一预占行。
+        在同一短写事务内检查实际目标的重放和额度，再写入预占行。
 
-        @param job_id 即将调用的任务。
+        @param job_id 已领取、即将调用的任务。
         @param now 预占的 UTC 毫秒。
         @param input_units 完整脱敏请求的预算量。
         @param output_units 最大输出预算量。
-        @return 降级原因或 None；只有 None 可执行外部调用。
+        @param model 实际目标模型。
+        @return 账本主键与降级原因，仅成功预占时有主键。
+        @throws sqlite3.Error 无法读取或写入账本。
         """
-        reason = self.replay_blocker(job_id) or self.eligibility(now, input_units, output_units)
+        reason = self.replay_blocker(job_id, model=model) or self.eligibility(now, input_units, output_units, model=model)
         if reason:
-            return reason
-        self.con.execute("""
+            return None, reason
+        entry = self.con.execute("""
             INSERT INTO usage_ledger(job_id,provider,model,started_at,state,reserved_in,reserved_out,reserved_micro)
             VALUES(?,?,?,?,'reserved',?,?,?)
-            """, (job_id, self.provider, self.model, now, input_units, output_units, self._cost(input_units, output_units)))
-        return None
+            """, (job_id, self.provider, model, now, input_units, output_units, self._cost(input_units, output_units))).lastrowid
+        return entry, None
 
-    def mark_unknown(self, job_id: int, now: int, error: str | None) -> None:
+    def compact_replay_blocker(self, project_id: int, compact_key: str, *, model: str) -> str | None:
         """
-        记录计费不可确认的已预占调用，继续保留完整额度。
-
-        @param job_id 已预占任务 ID。
-        @param now 结束或发现中断的 UTC 毫秒。
-        @param error 失败码；合法结果无用量时可为空。
-        @return 无。
-        """
-        self.con.execute("""
-            UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code=?
-            WHERE job_id=? AND state='reserved'
-            """, (now, error, job_id))
-
-    def settle(self, job_id: int, now: int, usage: Usage | None, error: str | None = None) -> None:
-        """
-        如实结算可确认用量，不将超出预占视为失败；用量缺失则按未知保留占用。
-
-        @param job_id 已预占任务 ID。
-        @param now 结束的 UTC 毫秒。
-        @param usage 适配器确认的实际用量。
-        @param error 如实记录的本次降级错误码。
-        @return 无。
-        """
-        self._settle("job_id", job_id, now, usage, error)
-
-    def _settle(self, column: str, key: int, now: int, usage: Usage | None, error: str | None) -> None:
-        """
-        使用两阶段内部定义的账本键更新用量，不允许重复结算。
-
-        @param column 固定内部列名，只能为 job_id 或 id。
-        @param key 对应的账本定位值。
-        @param now 计费确认或结束时间。
-        @param usage 可确认用量，缺少时保留预占。
-        @param error 稳定错误码或 None。
-        @return 无。
-        """
-        if usage is None:
-            self.con.execute(f"""
-                UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code=?
-                WHERE {column}=? AND state='reserved'
-                """, (now, error, key))
-            return
-        i, o = usage.input_tokens, usage.output_tokens
-        self.con.execute(f"""
-            UPDATE usage_ledger SET state='settled',ended_at=max(started_at,?),used_in=?,used_out=?,used_micro=?,error_code=?
-            WHERE {column}=? AND state='reserved'
-            """, (now, i, o, self._cost(i, o), error, key))
-
-    def compact_replay_blocker(self, project_id: int, compact_key: str) -> str | None:
-        """
-        检查同一作用域和同一外发输入是否仍有未确认调用。
+        同一整理输入有进行中预占时一律拒绝，未知用量只阻断同目标。
 
         @param project_id 整理作用域内部 ID。
         @param compact_key 实际可发送输入的稳定指纹。
-        @return 未确认调用的原因，没有冲突时为 None。
+        @param model 实际目标模型。
+        @return 未确认调用的原因，无冲突时为 None。
+        @throws sqlite3.Error 无法读取账本。
         """
         row = self.con.execute("""
             SELECT 1 FROM usage_ledger WHERE compact_project_id=? AND compact_key=?
-            AND state IN ('reserved','unknown') LIMIT 1
-            """, (project_id, compact_key)).fetchone()
+              AND (state='reserved' OR (state='unknown' AND provider=? AND model=?)) LIMIT 1
+            """, (project_id, compact_key, self.provider, model)).fetchone()
         return "interrupted_request" if row else None
 
     def reserve_compact(self, project_id: int, compact_key: str, now: int, input_units: int,
-                        output_units: int) -> tuple[int | None, str | None]:
+                        output_units: int, *, model: str) -> tuple[int | None, str | None]:
         """
-        在同一事务检查防重放和共用额度，只为合格请求写账本。
+        在同一事务检查整理重放和共用额度，只为合格的实际目标写账本。
 
         @param project_id 整理作用域内部 ID。
         @param compact_key 本轮稳定输入指纹。
         @param now UTC 预占时间。
         @param input_units 完整请求的输入预占量。
         @param output_units 最大输出预占量。
+        @param model 实际目标模型。
         @return 账本主键与降级原因，仅成功预占时有主键。
+        @throws sqlite3.Error 无法读取或写入账本。
         """
-        reason = self.compact_replay_blocker(project_id, compact_key) or self.eligibility(now, input_units, output_units)
+        reason = (self.compact_replay_blocker(project_id, compact_key, model=model)
+                  or self.eligibility(now, input_units, output_units, model=model))
         if reason:
             return None, reason
         entry = self.con.execute("""
             INSERT INTO usage_ledger(compact_project_id,compact_key,provider,model,started_at,state,
                                      reserved_in,reserved_out,reserved_micro)
             VALUES(?,?,?,?,?,'reserved',?,?,?)
-            """, (project_id, compact_key, self.provider, self.model, now, input_units, output_units,
+            """, (project_id, compact_key, self.provider, model, now, input_units, output_units,
                   self._cost(input_units, output_units))).lastrowid
         return entry, None
 
     def settle_entry(self, ledger_id: int, now: int, usage: Usage | None, error: str | None = None) -> None:
         """
-        结算已预占的 Stage 2 调用；无法确认用量时保留预占与重放保护。
+        按预占行主键结算真实用量；缺少可信用量时保留完整预占，不重复结算。
 
         @param ledger_id 调用预占行主键。
         @param now 调用确认结束的 UTC 毫秒。
         @param usage 可核实的实际输入和输出量。
         @param error 稳定失败码或 None。
         @return 无。
+        @throws sqlite3.Error 无法结算账本。
         """
-        self._settle("id", ledger_id, now, usage, error)
+        if usage is None:
+            self.con.execute("""
+                UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code=?
+                WHERE id=? AND state='reserved'
+                """, (now, error, ledger_id))
+            return
+        i, o = usage.input_tokens, usage.output_tokens
+        self.con.execute("""
+            UPDATE usage_ledger SET state='settled',ended_at=max(started_at,?),used_in=?,used_out=?,used_micro=?,error_code=?
+            WHERE id=? AND state='reserved'
+            """, (now, i, o, self._cost(i, o), error, ledger_id))
 
-    def summarize(self, now: int) -> dict:
+    def summarize(self, now: int, *, stage: str = "distill") -> dict:
         """
-        返回日月余额与熔断，不占用预算或探测供应商。
+        返回全局日月余额和该阶段实际路线的熔断，不预占或探测供应商。
 
         @param now 状态查询的 UTC 毫秒。
+        @param stage 显示熔断的阶段，默认蒸馏。
         @return 带价格口径的账本摘要。
+        @throws sqlite3.Error 无法读取账本或阶段状态。
         """
         return {"day": self._period(now, month=False), "month": self._period(now, month=True),
-                "circuit": self.circuit_state(now), "cost_limits_enabled": self.cost_limits_enabled,
-                "cost_priced": self.cost_priced}
+                "circuit": self._public_circuit(self.select_model(stage, now).circuit),
+                "cost_limits_enabled": self.cost_limits_enabled, "cost_priced": self.cost_priced}

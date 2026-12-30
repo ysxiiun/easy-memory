@@ -10,7 +10,6 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 
-from .budget import BudgetManager
 from .config import Config
 from .database import bump_revision, invalidate_briefs, transaction
 from .errors import EmemError
@@ -103,7 +102,7 @@ def upsert_event(con, project: int, session: int, event: PreparedEvent, now: int
 
 def enqueue_jobs(con, config: Config, session: int, project_key: str, thread_id: str, snapshot_hash: str, now: int) -> int:
     """
-    分开新证据和只能在本地恢复的旧版本，再按 run 绑定固定编号。
+    将曾有未确认调用的证据单独分组，再按 run 绑定固定编号；能否外发由实际目标的账本判定。
 
     @param con 与观察状态关联的批次事务。
     @param config 蒸馏证据数量设置。
@@ -186,6 +185,7 @@ def observe_session(con, config: Config, project: ProjectRef, pid: int, project_
     @param now 本次扫描唯一 UTC 时间。
     @param stats 累加本批可核查计数。
     @return 无。
+    @throws sqlite3.Error 无法写入会话、证据或关联账本。
     """
     previous = con.execute("SELECT * FROM sessions WHERE project_id=? AND thread_id=?",
                            (pid, snapshot.thread_id)).fetchone()
@@ -211,9 +211,10 @@ def observe_session(con, config: Config, project: ProjectRef, pid: int, project_
           stable=excluded.stable,state=excluded.state RETURNING id
         """, (pid, snapshot.thread_id, snapshot.source_updated, snapshot.last_activity, now, summary, stable, state)).fetchone()[0]
     if not same:
-        budget = BudgetManager(con, config)
-        for (job_id,) in con.execute("SELECT id FROM distill_jobs WHERE session_id=? AND state='running'", (session,)):
-            budget.mark_unknown(job_id, now, "E_PROVIDER_INTERRUPTED")
+        con.execute("""
+            UPDATE usage_ledger SET state='unknown',ended_at=max(started_at,?),error_code='E_PROVIDER_INTERRUPTED'
+            WHERE state='reserved' AND job_id IN (SELECT id FROM distill_jobs WHERE session_id=? AND state='running')
+            """, (now, session))
         con.execute("""
             UPDATE distill_jobs SET state='obsolete',reason='snapshot_changed',finished_at=?
             WHERE session_id=? AND state IN ('queued','running')

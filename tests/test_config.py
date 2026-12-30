@@ -11,6 +11,7 @@ import secrets
 import stat
 
 from easy_memory.config import load_config, managed_path, project_ignored, resolve_home
+from easy_memory.distillers import make_distiller
 from easy_memory.errors import EmemError
 from tests.support import IsolatedTest, file_stamp
 
@@ -71,22 +72,55 @@ class ConfigTest(IsolatedTest):
         @return 无。
         """
         w = self.ws
-        self.assertEqual(w.call("init")[0]["schema_version"], 2)
+        self.assertEqual(w.call("init")[0]["schema_version"], 3)
         cfg = load_config(w.home)
         self.assertEqual(cfg.distill["provider"], "rule_only")
         self.assertEqual(cfg.deprecated_keys, ())
         self.assertNotIn("external_projects", cfg.distill)
         self.assertFalse({"radar_days", "radar_projects"} & cfg.render.keys())
         self.assertEqual((cfg.limits.max_evidence, cfg.limits.max_candidates), (12, 12))
-        self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens), (12000, 2048))
+        self.assertEqual((cfg.limits.max_input_tokens, cfg.limits.max_output_tokens, cfg.limits.max_response_bytes),
+                         (48000, 8192, 262144))
         self.assertEqual(cfg.budget, {
             "daily_calls": 200, "monthly_calls": 3000,
             "daily_input_tokens": 0, "daily_output_tokens": 0,
             "monthly_input_tokens": 0, "monthly_output_tokens": 0,
             "daily_cost_micro_cny": 0, "monthly_cost_micro_cny": 0,
             "input_micro_cny_per_million_tokens": 0, "output_micro_cny_per_million_tokens": 0,
-            "failure_threshold": 3, "cooldown_seconds": 21600,
+            "failure_threshold": 3, "cooldown_seconds": 3600,
         })
+
+    def test_stage_models_resolve_both_providers_without_editing_source_settings(self):
+        """
+        双供应商保持旧模型兼容，独立解析四槽位并保留精确模型名和显式旧冷却。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        legacy = {"distill": {"primary": "legacy（大写A）", "fallback": ""},
+                  "compact": {"primary": "legacy（大写A）", "fallback": ""}}
+        explicit = {"distill": {"primary": "首选（A）", "fallback": "首选（a）"},
+                    "compact": {"primary": "备用范围（C）", "fallback": "备用范围（D）"}}
+        cases = (({"model": "legacy（大写A）", "distill_model": "   "}, legacy),
+                 ({"distill_model": "首选（A）", "distill_fallback_model": "首选（a）",
+                   "compact_model": "备用范围（C）", "compact_fallback_model": "备用范围（D）"}, explicit),
+                 ({"distill_model": "首选（A）", "distill_fallback_model": "首选（A）",
+                   "compact_model": "   ", "compact_fallback_model": "首选（A）"},
+                  {stage: {"primary": "首选（A）", "fallback": ""} for stage in explicit}),
+                 ({"distill_model": "首选（A）", "distill_fallback_model": "备用（B）"},
+                  {"distill": {"primary": "首选（A）", "fallback": "备用（B）"},
+                   "compact": {"primary": "首选（A）", "fallback": ""}}))
+        for provider in ("qoder_cli", "openai_compatible"):
+            for settings, expected in cases:
+                with self.subTest(provider=provider, settings=settings):
+                    cfg = w.configure(distill={"provider": provider, provider: settings}, budget={"cooldown_seconds": 21600})
+                    before = cfg.distill[provider].copy()
+                    target = make_distiller(cfg, model=expected["compact"]["primary"])
+                    self.assertEqual(target.model, expected["compact"]["primary"])
+                    self.assertEqual(cfg.distill[provider], before)
+                    self.assertEqual(cfg.models, expected)
+                    self.assertEqual(cfg.budget["cooldown_seconds"], 21600)
 
     def test_deprecated_keys_are_ignored_without_rewriting_config(self):
         """
@@ -130,6 +164,23 @@ class ConfigTest(IsolatedTest):
             with self.subTest(overrides=overrides), self.assertRaises(EmemError) as raised:
                 self.ws.configure(distill=overrides)
             self.assertEqual(raised.exception.code, "E_CONFIG")
+
+    def test_explicit_historical_and_wide_token_limits_survive_init(self):
+        """
+        缺省值改变不会覆盖旧显式限额，也不收紧现有宽配额范围。
+
+        @return 无。
+        """
+        w = self.ws
+        w.call("init")
+        for input_tokens, output_tokens in ((12000, 2048), (200000, 32768), (200001, 32769)):
+            with self.subTest(input_tokens=input_tokens, output_tokens=output_tokens):
+                w.configure(distill={"max_input_tokens": input_tokens, "max_output_tokens": output_tokens})
+                before = file_stamp(w.home / "config.toml")
+                w.call("init")
+                limits = load_config(w.home).limits
+                self.assertEqual((limits.max_input_tokens, limits.max_output_tokens), (input_tokens, output_tokens))
+                self.assertEqual(file_stamp(w.home / "config.toml"), before)
 
     def test_budget_caps_accept_zero_and_reject_negative_values(self):
         """

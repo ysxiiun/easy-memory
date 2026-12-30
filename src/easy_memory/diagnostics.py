@@ -26,11 +26,11 @@ from .facts import enabled_projects
 from .launchd import LABEL, launch_directory
 from .schema import schema_version
 from .sources import SOURCES
-from .util import DAY_MS, atomic_write, canonical_json, iso_time
+from .util import DAY_MS, atomic_write, canonical_json, clip_bytes, iso_time
 
 HEARTBEAT_FILE = "run/health.json"
 MAX_HEARTBEAT_AT = 253402214399999
-WARNINGS = {"never_synced": "未同步", "stale": "同步心跳超时", "degraded": "同步异常", "circuit_open": "外部蒸馏熔断"}
+WARNINGS = {"never_synced": "未同步", "stale": "同步心跳超时", "degraded": "同步异常", "circuit_open": "外部模型熔断"}
 
 
 def read_heartbeat(config: Config) -> dict:
@@ -140,25 +140,85 @@ def _sync_health(marker: dict, config: Config, now: int, circuit: dict) -> dict:
     return result
 
 
+def _fallback_message(con, row: dict, now: int, budget: BudgetManager, fallbacks: list[dict]) -> str:
+    """
+    描述首选故障以及备选的实际接替、待复探或本地回退状态。
+
+    @param con 当前只读记忆库连接。
+    @param row 一条与当前配置匹配的阶段降级记录。
+    @param now 当前 UTC 毫秒。
+    @param budget 同一配置和账本的选路器。
+    @param fallbacks 当前快照有效的阶段记录。
+    @return 用于轻量健康提醒的单句文本。
+    @throws sqlite3.Error 无法读取实际备选的账本状态。
+    """
+    stage = row["stage"]
+    label = "蒸馏" if stage == "distill" else "归并"
+    primary = clip_bytes(row["primary_model"], 160) or "供应商默认模型"
+    fallback = clip_bytes(row["fallback_model"], 160)
+    event = "已熔断" if row["error_code"] == "circuit_open" else "调用失败"
+    route = budget.select_model(stage, now, fallbacks=fallbacks)
+    if route.circuit["open"]:
+        action = f"当前备选 {fallback} 不可用，已回退本地处理"
+    else:
+        latest = con.execute("""
+            SELECT state,error_code FROM usage_ledger
+            WHERE provider=? AND model=? AND started_at>=? AND (job_id IS NOT NULL)=?
+            ORDER BY id DESC LIMIT 1
+            """, (row["provider"], row["fallback_model"], row["failed_at"], stage == "distill")).fetchone()
+        succeeded = latest is not None and latest["state"] != "reserved" and (
+            latest["error_code"] is None or latest["error_code"].startswith("FILTERED:"))
+        if route.model == row["primary_model"]:
+            action = f"备选为 {fallback}，冷却已到期待复探首选"
+        elif succeeded:
+            action = f"已切换至备选 {fallback}"
+        else:
+            action = f"备选 {fallback} 尚未成功接替，未完成的请求回退本地处理"
+    return f"{label}首选模型 {primary} {event}，{action}，请更换首选模型。"
+
+
+def health_snapshot(con, config: Config, now: int, *, marker: dict | None = None) -> dict:
+    """
+    合成同口径的同步、熔断和模型降级健康快照；不访问来源或探测供应商。
+
+    @param con 当前只读记忆库连接。
+    @param config 后台周期与当前供应商和模型槽位。
+    @param now 当前 UTC 毫秒。
+    @param marker 已读取的心跳，缺省时现读。
+    @return 同步状态、公开熔断、当前模型降级及合成告警。
+    @throws sqlite3.Error 无法读取账本或阶段记录。
+    """
+    budget = BudgetManager(con, config)
+    fallbacks = budget.model_fallbacks()
+    circuit = budget.effective_circuit(now, fallbacks=fallbacks)
+    health = _sync_health(read_heartbeat(config) if marker is None else marker, config, now, circuit)
+    state = health["state"]
+    code = "circuit_open" if circuit["open"] and state == "degraded" else state
+    warning = None
+    if code != "healthy":
+        warning = {"code": code, "message": WARNINGS[code]}
+        if circuit["open"] and code != "circuit_open":
+            warning["circuit_open"] = True
+    if fallbacks:
+        message = " ".join(_fallback_message(con, row, now, budget, fallbacks) for row in fallbacks)
+        if warning is None:
+            warning = {"code": "model_fallback", "message": message}
+        else:
+            warning["message"] += "。" + message
+    return {"sync": health, "circuit": circuit, "model_fallbacks": fallbacks, "health_warning": warning}
+
+
 def health_warning(con, config: Config, now: int) -> dict | None:
     """
-    仅用一次心跳读和当前供应商的有界账本查询，不探测 LaunchAgent 或来源库。
+    轻量读命令复用状态快照的提醒，不探测 LaunchAgent 或来源库。
 
-    @param con search 已有的只读连接。
-    @param config 后台周期与选中蒸馏器配置。
-    @param now UTC 毫秒。
-    @return 一条计入输出预算的提示，健康时为空。
+    @param con 查询已有的只读连接。
+    @param config 后台周期与当前供应商和模型槽位。
+    @param now 当前 UTC 毫秒。
+    @return 合成告警；后台健康且无降级时为空。
+    @throws sqlite3.Error 无法读取账本或阶段记录。
     """
-    marker = read_heartbeat(config)
-    circuit = BudgetManager(con, config).circuit_state(now)
-    state = _sync_health(marker, config, now, circuit)["state"]
-    code = "circuit_open" if circuit["open"] and state == "degraded" else state
-    if code == "healthy":
-        return None
-    warning = {"code": code, "message": WARNINGS[code]}
-    if circuit["open"] and code != "circuit_open":
-        warning["circuit_open"] = True
-    return warning
+    return health_snapshot(con, config, now)["health_warning"]
 
 
 def _probe_launchctl(label: str) -> tuple[bool | None, int | None]:
@@ -207,12 +267,13 @@ def check_scheduler(*, directory: Path | None = None,
 
 def check_provider(config: Config) -> dict:
     """
-    静态校验已选择的供应商配置，不启动进程或发送请求。
+    静态校验实际蒸馏首选的供应商配置，不启动进程或发送请求。
 
     @param config 当前设置。
     @return 选中的供应商及稳定的可用性诊断。
+    @throws EmemError Qoder 运行目录不可安全访问。
     """
-    provider = make_distiller(config)
+    provider = make_distiller(config, model=config.models["distill"]["primary"])
     error = None
     try:
         if provider.name == "qoder_cli":
@@ -268,18 +329,17 @@ def status(con, config: Config, now: int, *, scheduler_probe=None) -> dict:
         """, (now,)).fetchall())
     jobs = dict(con.execute("SELECT state,count(*) FROM distill_jobs GROUP BY state").fetchall())
     recent = dict(con.execute("SELECT reason,count(*) FROM distill_jobs WHERE state='fallback' GROUP BY reason").fetchall())
-    circuit = BudgetManager(con, config).circuit_state(now)
     marker = read_heartbeat(config)
-    health = _sync_health(marker, config, now, circuit)
+    health = health_snapshot(con, config, now, marker=marker)
     review = con.execute("""
         SELECT count(*) FROM facts WHERE kind='preference' AND status='active' AND occurred_at<=?
         """, (now - 180 * DAY_MS,)).fetchone()[0]
     return {"schema_version": schema_version(con), "projects": len(enabled_projects(con, config)),
             "sessions": con.execute("SELECT count(*) FROM sessions").fetchone()[0], "facts": facts, "jobs": jobs,
-            "last_scan_at": iso_time(marker.get("last_scan_at"), config.tz), "last_sync_at": health["last_sync_at"],
-            "sync": health, "scheduler": check_scheduler(probe=scheduler_probe), "circuit": circuit,
+            "last_scan_at": iso_time(marker.get("last_scan_at"), config.tz), "last_sync_at": health["sync"]["last_sync_at"],
+            **health, "models": config.models, "scheduler": check_scheduler(probe=scheduler_probe),
             "preference_review_due": review,
-            "degraded": health["state"] != "healthy", "fallback_reasons": recent,
+            "degraded": health["sync"]["state"] != "healthy", "fallback_reasons": recent,
             "views": {"revision": revision, "rendered_revision": rendered, "pending": revision != rendered},
             "briefs": brief_status(con, config, now)}
 

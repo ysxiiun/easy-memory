@@ -326,6 +326,20 @@ class PreprocessTest(IsolatedTest):
         self.assertTrue(classify_sensitivity(clean.text))
         self.assertTrue(classify_sensitivity(None))
 
+    def test_packet_keeps_local_excerpt_and_caps_the_same_outgoing_evidence(self):
+        """
+        两种证据投影复用持久化身份，只有本地得到完整清洁正文。
+
+        @return 无。
+        """
+        excerpt = "核" * 401 + "x"
+        rows = [{"seq": 4, "role": "user", "excerpt": excerpt, "id": 71}]
+        local, = build_packet("p_fixture", rows, 4, excerpt_bytes=None).evidence
+        outgoing, = build_packet("p_fixture", rows, 4).evidence
+        self.assertEqual((local.id, local.event_id, local.text), ("e4", 71, excerpt))
+        self.assertEqual((outgoing.id, outgoing.event_id, outgoing.text), ("e4", 71, "核" * 341))
+        self.assertEqual(len(outgoing.text.encode()), 1023)
+
     def test_no_secret_persistence_or_outbound_for_sensitive_session(self):
         """
         敏感会话只保留安全语句、禁用外发，且输出和落库均无原始秘密。

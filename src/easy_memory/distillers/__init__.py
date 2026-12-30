@@ -14,16 +14,19 @@ DISTILLERS = {"rule_only": RuleOnlyDistiller, "qoder_cli": QoderCliDistiller,
               "openai_compatible": OpenAICompatibleDistiller}
 
 
-def make_distiller(config: Config):
+def make_distiller(config: Config, *, model: str):
     """
-    创建已明确配置的蒸馏器，不执行调用和外部诊断。
+    为实际目标创建适配器；只改设置副本，不调用供应商。
 
     @param config 入口已验证的配置。
+    @param model 解析后的目标模型；Qoder 允许空值使用供应商默认模型。
     @return 选中的内置蒸馏器。
+    @throws EmemError Qoder 运行目录越界或包含符号链接。
     """
     name = config.distill["provider"]
     if name == "rule_only":
         return RuleOnlyDistiller()
+    settings = {**config.distill[name], "model": model}
     if name == "qoder_cli":
-        return QoderCliDistiller(config.distill[name], managed_path(config.home, "run"))
-    return OpenAICompatibleDistiller(config.distill[name])
+        return QoderCliDistiller(settings, managed_path(config.home, "run"))
+    return OpenAICompatibleDistiller(settings)

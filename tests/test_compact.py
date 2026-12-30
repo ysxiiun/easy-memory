@@ -10,9 +10,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote, quote_plus
 
 from easy_memory.budget import BudgetManager
 from easy_memory.compact import compact
@@ -398,9 +400,9 @@ class CompactTest(IsolatedTest):
         self.assertIn(PROJECT_BODY["position"], (views / "projects" / key / "BRIEF.md").read_text(encoding="utf-8"))
         self.assertIn("我长期使用合成系统 fixtureSystem。", (views / "global" / "BRIEF.md").read_text(encoding="utf-8"))
 
-    def test_b0_06_unbacked_candidate_files_and_links_reject_the_entire_batch(self):
+    def test_hard_sensitive_brief_cannot_retire_but_safe_markdown_can(self):
         """
-        用可成立的替代关系证明不安全正文不得部分落库，确有输入的裸文件名仍有效。
+        有合法淘汰时，凭证整份拒收；安全 Markdown 与无逐字证据的文件名可规范化写入。
 
         @return 无。
         """
@@ -411,9 +413,11 @@ class CompactTest(IsolatedTest):
         key = project["project_key"]
         ordered = w.query("SELECT id,body FROM facts ORDER BY occurred_at,recorded_at,id")
         old, new = ordered[0], ordered[-1]
-        bad = ("查看 [本地配置](forged.toml)", "查看 [现有配置](config.toml)", "查看 `fake.py`", "检查 forged.toml:12")
-        good = "已核对 config.toml:12 和 v0.3.0；参考 https://example.invalid/fake.py 与 docs.example.invalid/notes，结果 1.25。"
-        responses = iter((*bad, good))
+        secret = "fixtureonly" + "0011223344556677"
+        bad = (f"```text\n正文\napi_key={secret}\n```", ("待核验" * 3000) + f"\nBearer {secret}")
+        safe = "## 核验\n```text\n- 查看 [本地配置](fresh.toml)\n```\n---\n2. 检查 config.toml:12。"
+        good = "核验\n查看 本地配置 (fresh.toml)\n检查 config.toml:12。"
+        responses = iter((*bad, safe))
 
         def respond(payload):
             """
@@ -436,7 +440,8 @@ class CompactTest(IsolatedTest):
             for text in bad:
                 with self.subTest(text=text):
                     report = w.call("compact", "--project", key, "--force")[0]
-                    self.assertEqual((report["retired"], report["reasons"]), (0, {"E_CANDIDATE_INVALID": 1}))
+                    self.assertEqual((report["retired"], report["reasons"], report["filtered_reasons"]),
+                                     (0, {"E_CANDIDATE_INVALID": 1}, {"sensitive_output": 1}))
                     self.assertEqual(w.query("SELECT old_id FROM fact_retirements"), [])
                     self.assertEqual(w.query("SELECT count(*) FROM facts WHERE status='active'"), [(5,)])
                     brief = w.call("brief", "--project", key)[0]
@@ -444,9 +449,11 @@ class CompactTest(IsolatedTest):
                                      ("fallback", "rule_only", "E_CANDIDATE_INVALID"))
                     self.assertNotIn(text, (w.home / "views/projects" / key / "BRIEF.md").read_text(encoding="utf-8"))
             passed = w.call("compact", "--project", key, "--force")[0]
-            self.assertEqual((passed["retired"], passed["fallback"]), (1, 0))
+            self.assertEqual((passed["retired"], passed["fallback"], passed["filtered_reasons"]), (1, 0, {}))
 
         self.assertEqual(w.query("SELECT old_id,replaced_by FROM fact_retirements"), [(old[0], new[0])])
+        self.assertEqual(w.query("SELECT error_code FROM usage_ledger WHERE compact_project_id=? ORDER BY id", (project["id"],)),
+                         [("E_CANDIDATE_INVALID:sensitive_output",), ("E_CANDIDATE_INVALID:sensitive_output",), (None,)])
         brief = w.call("brief", "--project", key)[0]
         self.assertEqual((brief["mode"], brief["brief"]["position"]), ("external", good))
 
@@ -559,7 +566,11 @@ class CompactTest(IsolatedTest):
             self.assertEqual(shortened["brief"]["position"], formal_sentence)
 
             self.external(server)
-            for unsafe in ("发布前检查src-reuse项目。", "核对 `forged.toml`。", "读取 /local/fixture.txt。", "[已脱敏] 应仅保留本地"):
+            harmless = {**formal, "open_items": "核对 `new_reference.toml`。"}
+            con.execute("UPDATE briefs SET brief_json=? WHERE project_id=?", (json.dumps(harmless), project["id"]))
+            self.assertEqual(w.call("compact", "--global", "--force")[0]["provider_calls"], 1)
+            self.assertEqual(request_body(server.requests[-1][3])["projects"][0]["brief"], harmless)
+            for unsafe in ("发布前检查src-reuse项目。", "读取 /local/fixture.txt。", "[已脱敏] 应仅保留本地"):
                 with self.subTest(unsafe=unsafe):
                     # 模拟仍有当前指纹的旧版存量正文，复用时不得跳过核验。
                     raw = json.dumps({**formal, "open_items": unsafe}, ensure_ascii=False)
@@ -568,6 +579,114 @@ class CompactTest(IsolatedTest):
                     projected, = request_body(server.requests[-1][3])["projects"]
                     self.assertEqual(projected, first)
                     self.assertNotIn(unsafe, json.dumps(projected, ensure_ascii=False))
+
+    def test_percent_encoded_roots_stay_local_in_facts_and_formal_briefs(self):
+        """
+        用真实 HTTP 检验四类 URL 边界前缀，以及带编码字段分隔符的等价路径；公开 URL 和回包照常保留。
+
+        @return 无。
+        """
+        w = self.ws
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="emem-encoded-", dir="/tmp"))).resolve()
+        source_settings = {"local_roots": [str(w.root), str(parent)]}
+        cfg, con = self.memory(source=source_settings)
+        source = self.source()
+        fixtures = {"encoded-space": "Private Team", "encoded-cjk": "合成私有目录"}
+        for i, (key, folder) in enumerate(fixtures.items()):
+            root = parent / folder
+            root.mkdir()
+            source.add_project(key, root, f"隔离登记工程 {i}")
+        scan(con, cfg, TICK - 3)
+        hidden = dict(w.query("SELECT external_id,root FROM projects WHERE external_id IN (?,?)", tuple(fixtures)))
+        host = "https://example.invalid"
+        private_urls = [host + quote(hidden["encoded-space"]) + "/guide",
+                        host + "/" + quote(hidden["encoded-cjk"], safe="") + "/guide"]
+        prefixes = ("?tab=示例&path=", "?tag=O'Reilly&path=", "?tab=示例#", ";tag=示例;dir=")
+        for root in hidden.values():
+            prefix, name = root.rsplit("/", 1)
+            dotted = f"{prefix}/.//{name}/../public"
+            via_parent = quote(f"{prefix}/staging/../{name}", safe="")
+            private_urls.extend((host + quote(root) + "/../public",
+                                 host + quote(root) + "/%2E%2E/public",
+                                 host + quote(dotted),
+                                 f"{host}/docs?path={quote(root)}/../public&tab=api",
+                                 f"{host}/docs?tab=api;path={quote(dotted, safe='')}#section-1",
+                                 f"{host}/docs?path={quote_plus(dotted, safe='/')}",
+                                 f"{host}/docs?path={via_parent}&next=/../public",
+                                 f"{host}/docs#{quote(dotted)}",
+                                 f"{host}/docs#view=api&dir={quote(dotted, safe='')}",
+                                 f"{host}/docs;v=1;dir={quote(dotted, safe='')}",
+                                 f"{host}/docs;dir={quote(root)}/guide"))
+            for spelling in (root + "/guide", dotted, f"{prefix}/staging/../{name}"):
+                private_urls.extend(host + "/docs" + start + encode(spelling, safe="")
+                                    for start in prefixes for encode in (quote, quote_plus))
+        prefix, name = hidden["encoded-space"].rsplit("/", 1)
+        for separator in "&;#=?":
+            spelling = f"{prefix}/R{separator}D/../{name}"
+            private_urls.extend(host + "/docs" + start + encode(spelling, safe="")
+                                for start in prefixes for encode in (quote, quote_plus))
+        private_urls = list(dict.fromkeys(private_urls))
+        public = [host + "/docs/public%20guide/%E5%BC%95%E7%94%A8;v=1?tab=api#section-1",
+                  *(host + "/docs" + start + "%2Fpublic%2Fguide" for start in prefixes),
+                  host + "/docs" + prefixes[0] + quote("/public/R&D/../guide", safe="")]
+        (pid,), = w.query("SELECT id FROM projects WHERE external_id='fixture-project'")
+        visible = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        reuse = self.project(con, "encoded-brief")
+        blocked = tuple(f"个人核对文档 {i}：{url}。" for i, url in enumerate(private_urls))
+        allowed = tuple(f"个人核对公开文档 {i}：{url}。" for i, url in enumerate(public)) + (
+            "个人习惯：发布前核对 `docs/guide.md`。", "个人习惯：每次检查公开说明。")
+        self.add(con, cfg, visible, *blocked, *allowed, kind=Kind.PREFERENCE)
+        safe_rule = "发布前必须核对合成项目档案。"
+        self.add(con, cfg, reuse, safe_rule)
+        formal = PROJECT_BODY.copy()
+
+        def respond(payload):
+            """
+            使合成正式简报来自真实整理响应，而不是直接注入存储。
+
+            @param payload 实际发给本机 HTTP 伪服务的请求。
+            @return 当前作用域的合约响应。
+            """
+            packet = request_body(payload)
+            result = candidate(packet)
+            if packet["project"] == reuse["project_key"]:
+                result["brief"] = formal
+            return completion(result)
+
+        with HTTPStub() as server:
+            server.respond = respond
+            cfg = w.configure(source={**source_settings, "ignore_projects": [f"id:{key}" for key in fixtures]},
+                              distill={"provider": "openai_compatible",
+                                       "openai_compatible": {"base_url": server.base, "model": "fixture-model"}},
+                              budget={"daily_calls": 0})
+            first = self.run_compact(con, cfg, force=True)
+            self.assertEqual((first["provider_calls"], first["fallback"]), (3, 0))
+            packets = [request_body(entry[3]) for entry in server.requests]
+            direct = next(p for p in packets if p["project"] == visible["project_key"])
+            global_packet = packets[-1]
+            self.assertEqual(global_packet["scope"], "global")
+            for packet in (direct, global_packet):
+                with self.subTest(scope=packet["scope"]):
+                    self.assertCountEqual([fact["text"] for fact in packet["facts"]], allowed)
+                    raw = json.dumps(packet, ensure_ascii=False)
+                    for url in private_urls:
+                        self.assertNotIn(url, raw)
+
+            for i, url in enumerate((*private_urls, *public), 1):
+                with self.subTest(brief_url=url):
+                    formal["position"] = f"已核对 [示例指南]({url})。"
+                    report = self.run_compact(con, cfg, at=TICK + i, selected=reuse["id"], force=True)
+                    self.assertEqual((report["provider_calls"], report["fallback"]), (2, 0))
+                    ((stored,),) = w.query("SELECT brief_json FROM briefs WHERE project_id=?", (reuse["id"],))
+                    position = f"已核对 示例指南 ({url})。"
+                    self.assertEqual(json.loads(stored)["position"], position)
+                    last = request_body(server.requests[-1][3])
+                    reused = next(p["brief"] for p in last["projects"] if p["project"] == reuse["project_key"])
+                    if url in public:
+                        self.assertEqual(reused["position"], position)
+                    else:
+                        self.assertNotIn(url, json.dumps(last, ensure_ascii=False))
+                        self.assertEqual(reused["architecture"], safe_rule)
 
     def test_b1_01_hidden_project_source_ids_are_excluded_from_all_outgoing_text(self):
         """
@@ -697,9 +816,9 @@ class CompactTest(IsolatedTest):
                 brief, = [p["brief"] for p in packet["projects"]]
                 self.assertEqual(brief["architecture"], allowed)
 
-    def test_b1_03_generic_file_references_reject_a_valid_retirement_batch(self):
+    def test_mixed_retirements_store_legal_relations_and_brief_without_degrading(self):
         """
-        八条真实自动事实给出两个淘汰额度；仅改变候选文件正文，比较提交与本地回退。
+        八条实发自动事实中，包外、重复和超额关系不妨碍两个合法替代同事务落库。
 
         @return 无。
         """
@@ -710,51 +829,39 @@ class CompactTest(IsolatedTest):
         key = project["project_key"]
         ordered = w.query("SELECT id,body,origin FROM facts ORDER BY occurred_at,recorded_at,id")
         self.assertEqual([row[2] for row in ordered], ["rule_only"] * 8)
-        old, new = ordered[0], ordered[-1]
-        bad = ("复核 `forged.csv:12`。", "复核 `forged.vue`。", "复核 `forged.xyz:5`。", "Check forged.arbitraryext:5.")
-        good = ("已核对 `config.toml:12`、`stableSymbol`、`v0.3.0` 和 1.25；"
-                "服务为 `api.example.invalid:8443`、`localhost:8080`、`127.0.0.1:8080`，参考 https://example.invalid/a.vue。")
-        notes = iter((*bad, good))
+        good = "已核对 `fresh.csv:12` 与 `review.xyz:5`；参考 https://example.invalid/a.vue。"
 
         def respond(payload):
             """
-            返回相同的同源替代关系，用实际发送的匿名编号绑定，仅改变本次栏目。
+            用实发别名生成两个同目标关系，并混入无效项。
 
             @param payload 本机伪供应商收到的请求。
-            @return 正常 HTTP 响应；项目正文可含待拒绝的伪造引用。
+            @return 合法正文及混合关系。
             """
             packet = request_body(payload)
             if packet["scope"] == "global":
-                return completion(candidate(packet))
+                return completion(candidate(packet, [{"old_id": "a9", "replaced_by": "a1"}]))
+            self.assertEqual(packet["max_retirements"], 2)
+            self.assertCountEqual([fact["text"] for fact in packet["facts"]], texts)
             aliases = {row["text"]: row["id"] for row in packet["facts"]}
-            result = candidate(packet, [{"old_id": aliases[old[1]], "replaced_by": aliases[new[1]]}])
-            result["brief"] = {**PROJECT_BODY, "position": next(notes)}
+            a, b, c, *_, target = [aliases[row[1]] for row in ordered]
+            pairs = [("a99", target), (a, target), (a, b), (b, target), (c, target)]
+            rows = [{"old_id": x, "replaced_by": y} for x, y in pairs]
+            result = candidate(packet, rows)
+            result["brief"] = {**PROJECT_BODY, "position": good}
             return completion(result)
 
-        view = w.home / "views" / "projects" / key / "BRIEF.md"
         with HTTPStub() as server:
             server.respond = respond
             self.external(server)
-            for rejected in bad:
-                with self.subTest(rejected=rejected):
-                    report = w.call("compact", "--project", key, "--force")[0]
-                    self.assertEqual((report["provider_calls"], report["retired"], report["fallback"], report["reasons"]),
-                                     (2, 0, 1, {"E_CANDIDATE_INVALID": 1}))
-                    self.assertEqual(w.query("SELECT count(*) FROM fact_retirements"), [(0,)])
-                    self.assertEqual(w.query("SELECT count(*) FROM facts WHERE status='active'"), [(8,)])
-                    shown = view.read_text(encoding="utf-8")
-                    self.assertIn(texts[0], shown)
-                    self.assertNotIn(rejected, shown)
             report = w.call("compact", "--project", key, "--force")[0]
-            self.assertEqual((report["provider_calls"], report["retired"], report["fallback"], report["reasons"]), (2, 1, 0, {}))
-            packets = [request_body(entry[3]) for entry in server.requests]
-
-        self.assertEqual([p["scope"] for p in packets], ["project", "global"] * (len(bad) + 1))
-        for packet in packets[::2]:
-            self.assertEqual(packet["max_retirements"], 2)
-            self.assertCountEqual([fact["text"] for fact in packet["facts"]], texts)
-        self.assertEqual(w.query("SELECT old_id,replaced_by FROM fact_retirements"), [(old[0], new[0])])
-        self.assertEqual(w.query("SELECT count(*) FROM facts WHERE status='active'"), [(7,)])
+        self.assertEqual((report["provider_calls"], report["retired"], report["fallback"], report["degraded"]), (2, 2, 0, False))
+        self.assertEqual((report["reasons"], report["filtered_reasons"]), ({}, {"invalid_retirement": 4}))
+        self.assertEqual(w.query("SELECT old_id,replaced_by FROM fact_retirements ORDER BY old_id"),
+                         sorted((row[0], ordered[-1][0]) for row in ordered[:2]))
+        self.assertEqual(w.query("SELECT error_code FROM usage_ledger ORDER BY id"),
+                         [("FILTERED:invalid_retirement=3",), ("FILTERED:invalid_retirement=1",)])
+        self.assertEqual(w.query("SELECT count(*) FROM facts WHERE status='active'"), [(6,)])
         brief = w.call("brief", "--project", key)[0]
         self.assertEqual((brief["mode"], brief["brief"]["position"]), ("external", good))
 
@@ -1019,72 +1126,48 @@ class CompactTest(IsolatedTest):
                 self.assertEqual(briefs[clipped]["position"], clipped_sentence)
                 self.assertIn(control, clipped_sentence)
 
-    def test_b2_02_and_03_file_reference_acceptance_is_atomic_in_each_home(self):
+    def test_generic_and_quoted_file_references_no_longer_require_exact_citation(self):
         """
-        泛扩展名和带空格的文件名不能绕过核验，已发送的文件仍可附带行号。
+        泛扩展名和带空格的相对路径允许写入，行号保留，合法淘汰仍原子提交。
 
         @return 无。
         """
-        bad = (("`forged.xyz#L5`", "forged.xyz"), ("`forged.tar.gz#L10-L18`", "forged.tar.gz"),
-               ("`fake file.xyz`", "fake file.xyz"), ("`forged.xyz:5`", "forged.xyz"),
-               ("`forged.csv:12`", "forged.csv"), ("`forged.vue`", "forged.vue"), ("forged.xyz#L5", "forged.xyz"))
-        good = ("config.toml:12", " config.toml:12", " `config.toml:12`")
-        self._assert_file_reference_acceptance(bad, good)
+        references = ("`fresh.xyz#L5`", "`archive.tar.gz#L10-L18`", "`local file.xyz`", "`fresh.xyz:5`",
+                      "`fresh.csv:12`", "`fresh.vue`", "fresh.xyz#L5", "config.toml:12", " config.toml:12", " `config.toml:12`")
+        self._assert_file_reference_acceptance(references)
 
-    def test_b3_02_colon_and_quoted_coordinate_references_are_atomic(self):
+    def test_colon_and_quoted_coordinate_references_keep_plain_text(self):
         """
-        冒号前驱、行列后缀和未命中的反引号块不能绕过候选文件核验。
+        冒号、行列后缀和行内代码不使正常相对引用退回本地规则。
 
         @return 无。
         """
-        bad = ((":forged.xyz#L5", "forged.xyz"), (":forged.xyz:5", "forged.xyz"),
-               (":forged.xyz:5:7", "forged.xyz"), ("`forged.py:12:3`", "forged.py"),
-               ("`forged.xyz:5:7`", "forged.xyz"), ("`检查 forged.xyz:5:7`", "forged.xyz"),
-               ("`检查 (forged.xyz:5:7) 后确认`", "forged.xyz"))
-        good = (":config.toml#L5", ":config.toml:12", "`config.toml:12:3`")
-        self._assert_file_reference_acceptance(bad, good)
+        references = (":fresh.xyz#L5", ":fresh.xyz:5", ":fresh.xyz:5:7", "`fresh.py:12:3`", "`fresh.xyz:5:7`",
+                      "`检查 fresh.xyz:5:7`", "`检查 (fresh.xyz:5:7) 后确认`", ":config.toml#L5", ":config.toml:12")
+        self._assert_file_reference_acceptance(references)
 
-    def test_r2_b0_02_url_and_unicode_filename_references_are_atomic(self):
+    def test_url_and_unicode_filename_references_keep_plain_text(self):
         """
-        网址后的引用和 Unicode 裸文件名同样要求实发证据，拒绝时不改变业务索引。
+        普通 URL、嵌套括号和中文相对文件名可以与真实淘汰一起提交。
 
         @return 无。
         """
-        host = "example.com"
-        prefix = f"参考(https://{host}/a/b)复核:"
-        bad = ((f"{prefix}forged.xyz#L5", "forged.xyz"), (f"{prefix}forged.py:12", "forged.py"),
-               ("复核:伪造.py:12", "伪造.py"), ("复核:伪造.xyz#L5", "伪造.xyz"),
-               ("复核:伪造.py", "伪造.py"), ("复核 伪造2026.xyz:5:7", "伪造2026.xyz"))
-        good = (f"{prefix}config.toml:12", "复核:中文配置.toml:12")
-        self._assert_file_reference_acceptance(bad, good, prefix="", additional_file="中文配置.toml")
+        prefix = "参考(https://example.invalid/a/b)复核:"
+        references = (f"{prefix}fresh.xyz#L5", f"{prefix}fresh.py:12", "复核:新建.py:12", "复核:新建.xyz#L5",
+                      "复核:新建.py", "复核 新建2026.xyz:5:7", f"{prefix}config.toml:12", "复核:中文配置.toml:12",
+                      "复核《新建.py:12》", "复核《新建.xyz#L5》", "复核:新建.xyz：12", "参考 https://example.invalid/a/(b(c))/d")
+        self._assert_file_reference_acceptance(references, prefix="", additional_file="中文配置.toml")
 
-    def test_r2_b1_02_and_04_unicode_locations_and_nested_urls_are_atomic(self):
+    def _assert_file_reference_acceptance(self, references, *, prefix="复核", additional_file=None):
         """
-        外层标点后的伪造文件令淘汰原子回退，合法嵌套 URL 和已取证文件正常提交。
+        用独立库和真实自动事实验证候选正文、淘汰及索引提交。
 
-        @return 无。
-        """
-        host = "example.com"
-        prefix = f"参考(https://{host}/a/b)"
-        bad = ((f"{prefix}伪造.py:12", "伪造.py"), (f"{prefix}伪造.xyz#L5", "伪造.xyz"),
-               ("复核《伪造.py:12》", "伪造.py"), ("复核《伪造.xyz#L5》", "伪造.xyz"),
-               ("复核:伪造.xyz：12", "伪造.xyz"), ("复核:伪造config.toml:12", "伪造config.toml"),
-               ("复核 伪造config.toml:12", "伪造config.toml"))
-        good = ("复核config.toml:12", "复核:中文配置.toml:12", f"参考 https://{host}/a/(b(c))/d")
-        self._assert_file_reference_acceptance(bad, good, prefix="", additional_file="中文配置.toml")
-
-    def _assert_file_reference_acceptance(self, bad, good, *, prefix="复核", additional_file=None):
-        """
-        为每个候选建立独立库和真实自动事实，核对淘汰、索引及全局整理可见的结果。
-
-        @param bad 待拒绝的引用及不应落库或外发的文件名。
-        @param good 可由包内证据定位到的引用。
+        @param references 模型输出中可接受的普通文件和 URL 引用。
         @param prefix 各候选统一前缀；候选已有上下文时传空字符串。
-        @param additional_file 额外在来源事实中声明的完整文件名。
+        @param additional_file 来源事实中的额外完整文件名。
         @return 无。
         """
-        cases = [(f"{prefix}{ref}。", missing) for ref, missing in bad]
-        cases += [(f"{prefix}{ref}。参考 https://example.invalid/a.vue；版本 `v0.3.0`。", None) for ref in good]
+        cases = [f"{prefix}{ref}。" for ref in references]
         file_facts = ["发布必须核对 config.toml。"]
         if additional_file:
             file_facts.append(f"发布必须核对 {additional_file} 和 fixture_unicode。")
@@ -1093,7 +1176,7 @@ class CompactTest(IsolatedTest):
                       "SELECT fact_id,entity FROM fact_entities ORDER BY fact_id,entity")
 
         with HTTPStub() as server:
-            for position, missing in cases:
+            for position in cases:
                 with self.subTest(position=position), tempfile.TemporaryDirectory(dir=self.ws.tmp) as directory:
                     w = TemporaryWorkspace(Path(directory))
                     w.call("init")
@@ -1140,25 +1223,16 @@ class CompactTest(IsolatedTest):
                     result = report["provider_calls"], report["retired"], report["fallback"], report["reasons"]
                     relations = w.query("SELECT old_id,replaced_by FROM fact_retirements")
                     active = w.query("SELECT count(*) FROM facts WHERE status='active'")
+                    self.assertEqual(result, (2, 1, 0, {}))
+                    self.assertEqual((brief["mode"], brief["brief"]["position"]), ("external", position))
+                    self.assertEqual((active, relations), ([(7,)], [(old[0], new[0])]))
+                    self.assertEqual([w.query(sql) for sql in statements],
+                                     [[row for row in entries if row[0] != old[0]] for entries in indexes])
                     view = w.home / "views" / "projects" / key / "BRIEF.md"
-                    if missing is not None:
-                        self.assertEqual(result, (2, 0, 1, {"E_CANDIDATE_INVALID": 1}))
-                        self.assertEqual((brief["mode"], brief["fallback_reason"]), ("fallback", "E_CANDIDATE_INVALID"))
-                        self.assertEqual((active, relations), ([(8,)], []))
-                        self.assertEqual([w.query(sql) for sql in statements], indexes)
-                        self.assertCountEqual(w.query("SELECT body FROM facts"), [(text,) for text in texts])
-                        shown = view.read_text(encoding="utf-8")
-                        projected, = packets[1]["projects"]
-                        self.assertIn(texts[0], shown)
-                        self.assertIn(texts[0], projected["brief"]["architecture"])
-                        for surface in (shown, str(w.query("SELECT brief_json FROM briefs")),
-                                        json.dumps(packets[1], ensure_ascii=False)):
-                            for forbidden in (missing, "forged", "伪造"):
-                                self.assertNotIn(forbidden, surface)
-                    else:
-                        self.assertEqual(result, (2, 1, 0, {}))
-                        self.assertEqual((brief["mode"], brief["brief"]["position"]), ("external", position))
-                        self.assertEqual((active, relations), ([(7,)], [(old[0], new[0])]))
+                    shown = view.read_text(encoding="utf-8")
+                    for marker in "`#()":
+                        shown = shown.replace("\\" + marker, marker)
+                    self.assertIn(position, shown)
 
     def test_b1_04_sent_stage_one_checks_live_sources_outside_the_business_transaction(self):
         """
@@ -1329,9 +1403,9 @@ class CompactTest(IsolatedTest):
         self.assertEqual([i["action"] for i in recovered["items"]], ["skip", "local"])
         self.assertEqual(self.ws.query("SELECT pending_global FROM briefs WHERE project_id=1"), [(0,)])
 
-    def test_v031_ac05_http_global_prefix_validation_uses_actual_packet(self):
+    def test_http_global_workstreams_sort_any_valid_subset_and_filter_invalid_entries(self):
         """
-        逆序规范化、冷尾省略合法，缺口或非法键整批回退且只请求一次。
+        实发项目键可有缺口，重复或未知项独立过滤；无任何有效正文才回退。
 
         @return 无。
         """
@@ -1342,7 +1416,10 @@ class CompactTest(IsolatedTest):
         keys = [p["project_key"] for p in projects]
         with HTTPStub() as server:
             cfg = self.external(server)
-            for i, indexes in enumerate(((2, 1, 0), (1, 0), (0, 2), (0, 0), (0, 3))):
+            cases = (((2, 1, 0), keys, {}), ((1, 0), keys[:2], {}), ((0, 2), [keys[0], keys[2]], {}),
+                     ((0, 0), keys[:1], {"invalid_workstream": 1}), ((0, 3), keys[:1], {"invalid_workstream": 1}),
+                     ((0, 0, 1, 2), keys, {"invalid_workstream": 1}), ((3,), keys, {"invalid_workstream": 1, "schema_invalid": 1}))
+            for i, (indexes, expected, filtered) in enumerate(cases):
                 def respond(payload):
                     """
                     用本次实际请求的匿名键构造指定保留集合。
@@ -1363,11 +1440,12 @@ class CompactTest(IsolatedTest):
                 with self.subTest(indexes=indexes):
                     self.assertEqual((result["provider_calls"], len(server.requests)), (1, i + 1))
                     (stored, mode, limited), = self.ws.query("SELECT brief_json,mode,limited FROM briefs WHERE project_id=1")
-                    self.assertEqual(mode, "external" if i < 2 else "fallback")
-                    self.assertEqual(result["reasons"], {} if i < 2 else {"E_CANDIDATE_INVALID": 1})
-                    self.assertEqual([r["project"] for r in json.loads(stored)["workstreams"]], keys[:2] if i == 1 else keys)
-                    if i == 1:
-                        self.assertTrue(limited)
+                    fallback = "schema_invalid" in filtered
+                    self.assertEqual(mode, "fallback" if fallback else "external")
+                    self.assertEqual(result["reasons"], {"E_CANDIDATE_INVALID": 1} if fallback else {})
+                    self.assertEqual(result["filtered_reasons"], filtered)
+                    self.assertEqual([r["project"] for r in json.loads(stored)["workstreams"]], expected)
+                    self.assertEqual(bool(limited), len(expected) < len(keys))
 
     def test_v031_ac06_b0_01_b1_01_visible_names_are_blocked_only_as_identities(self):
         """
@@ -1405,7 +1483,7 @@ class CompactTest(IsolatedTest):
             w.configure(distill=settings, source={"ignore_projects": ["id:global"]} if scope[0] == "--project" else {})
             self.assertEqual(w.call("compact", "--force", *scope, env=env)[0]["provider_calls"], 1)
             observed = json.loads(report.read_bytes())
-            self.assertIn("连续前缀", observed["argv"][observed["argv"].index("--system-prompt") + 1])
+            self.assertIn("近期优先", observed["argv"][observed["argv"].index("--system-prompt") + 1])
             packets.append(observed["stdin"])
 
         self.assertEqual([r["scope"] for r in packets], ["project", "global", "project", "global"])
@@ -1421,62 +1499,77 @@ class CompactTest(IsolatedTest):
             else:
                 self.assertEqual({r["text"] for r in packet["facts"]}, {*normal, profile})
 
-    def test_v031_b0_03_stage_one_rejects_reversed_and_temporary_preferences(self):
+    def test_stage_one_paraphrased_preference_reaches_search_show_and_both_global_views(self):
         """
-        真实 HTTP 蒸馏拒绝反向偏好，本地回退只保存稳定原句，不保存临时限定。
+        真实 HTTP 生成的转述和同批决策均以外部来源保存；画像可进入本地和外部全局第一栏。
 
         @return 无。
         """
+        from easy_memory.search import search, show
+
         cfg, con = self.memory()
         source = self.source()
-        text = "我偏好中文回复。"
-        source.thread(text=text)
-        source.thread("temporary-context", text="我偏好短答案，仅今天有效。仅当前会话，我偏好英文回复。"
-                      "我偏好清单。仅对当前会话生效。")
+        preference = "回复应先给结论，随后展开细节。"
+        decision = "本轮使用 SQLite 保存记录。"
+        source.thread(text="平时我喜欢直接先看结论再看细节。决定用 SQLite 存记录。")
         scan(con, cfg, TICK)
         scan(con, cfg, TICK + 1)
         with HTTPStub() as server:
-            def reversed_claim(payload):
+            def respond(payload):
                 """
-                对稳定证据返回反向意图，对临时证据返回去掉限定的偏好。
+                蒸馏回复真实引用，整理读取实际画像并返回自然归纳。
 
-                @param payload 完整的本机 Stage 1 HTTP 请求。
-                @return 独立构造的错误候选。
+                @param payload 本机伪服务收到的两阶段 HTTP 请求。
+                @return 合成供应商响应。
                 """
                 pack = request_body(payload)
-                e = next(e for e in pack["evidence"] if e["role"] == "user")
-                reply = "我不喜欢中文回复。" if e["text"] == text else "我偏好短答案。"
-                return completion({"facts": [{"kind": "preference", "text": reply, "evidence_ids": [e["id"]]}]})
+                if pack["schema"] == 1:
+                    self.assertIn("自然转述", payload["messages"][0]["content"])
+                    user = next(e["id"] for e in pack["evidence"] if e["role"] == "user")
+                    assistant = next(e["id"] for e in pack["evidence"] if e["role"] == "assistant")
+                    return completion({"facts": [{"kind": "preference", "text": preference, "evidence_ids": [user, assistant]},
+                                                 {"kind": "decision", "text": decision, "evidence_ids": [user]}]})
+                self.assertEqual([f["text"] for f in pack["facts"]], [preference])
+                answer = candidate(pack)
+                answer["brief"]["preferences"] = "沟通时结论先行。"
+                return completion("```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```")
 
-            server.respond = reversed_claim
+            server.respond = respond
             cfg = self.external(server)
-            result = distill(con, cfg, TICK + 2, clock=lambda: TICK + 2)
-            self.assertEqual((result["provider_calls"], result["facts_created"], result["reasons"]),
-                             (2, 1, {"E_CANDIDATE_INVALID": 2}))
-        self.assertEqual(self.ws.query("SELECT body,status,origin FROM facts"), [(text, "active", "rule_only")])
-        cfg = self.ws.configure()
-        self.run_compact(con, cfg, TICK + 3, selected=1, force=True)
-        body = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
-        self.assertEqual(body["preferences"], text)
+            report = distill(con, cfg, TICK + 2, clock=lambda: TICK + 2)
+            self.assertEqual((report["provider_calls"], report["facts_created"], report["reasons"]), (1, 2, {}))
+            self.assertEqual(self.ws.query("SELECT body,status,origin FROM facts ORDER BY id"),
+                             [(preference, "active", "openai_compatible"), (decision, "active", "openai_compatible")])
+            result, = search(con, cfg, "先给结论", TICK + 2)["items"]
+            self.assertEqual(result["summary"], preference)
+            self.assertEqual(show(con, cfg, result["public_id"], TICK + 2)["body"], preference)
+            self.assertEqual(self.ws.query("""
+                SELECT e.role,e.message_id,f.occurred_at,e.occurred_at FROM facts f
+                JOIN fact_evidence x ON f.id=x.fact_id JOIN source_events e ON e.id=x.event_id WHERE f.kind='preference'
+                """), [("user", "thread-01:user", AT - 2, AT - 2)])
 
-    def test_v031_b1_02_http_respects_limiting_clauses_and_keeps_independent_preferences(self):
+            local = self.ws.configure()
+            self.run_compact(con, local, TICK + 3, selected=1, force=True)
+            sql = "SELECT brief_json FROM briefs WHERE project_id=1"
+            self.assertEqual(json.loads(self.ws.query(sql)[0][0])["preferences"], preference)
+            cfg = self.external(server)
+            external = self.run_compact(con, cfg, TICK + 4, selected=1, force=True)
+            self.assertEqual((external["provider_calls"], external["fallback"]), (1, 0))
+            self.assertEqual(json.loads(self.ws.query(sql)[0][0])["preferences"], "沟通时结论先行。")
+
+    def test_root_failure_falls_back_to_local_stable_statement_extraction(self):
         """
-        HTTP 蒸馏不能省略临时限定入库，但仍能引用同一消息中独立的长期自述。
+        根结构错误才触发规则回退；本地仍识别临时限定，有效外部转述可独立入库。
 
         @return 无。
         """
         cfg, con = self.memory()
         source = self.source()
-        fallback_pref, external_pref = "我长期使用 macOS。", "我的主力手机是合成设备。"
-        inline = "我偏好 Markdown，仅本会话有效。"
-        cases = {
-            "我偏好中文回复。仅今天有效，明天恢复默认。" + fallback_pref: "我偏好中文回复。",
-            "我偏好短答案。仅当前会话，不要长期记住。": "我偏好短答案。",
-            inline: inline,
-            "我偏好 Markdown（仅本会话有效）。": "我偏好 Markdown（仅本会话有效）。",
-            "我偏好用表格；仅今天有效。": "我偏好用表格。",
-            "我偏好英文回复。仅本轮会话，明天还没决定。" + external_pref: external_pref,
-        }
+        fallback_pref, external_pref = "我长期使用 macOS。", "长期使用合成型号的主力手机。"
+        external_source = "我偏好英文回复。仅本轮会话，明天还没决定。我的主力手机是合成型号。"
+        cases = ("我偏好中文回复。仅今天有效，明天恢复默认。" + fallback_pref,
+                 "我偏好短答案。仅当前会话，不要长期记住。", "我偏好 Markdown，仅本会话有效。",
+                 "我偏好 Markdown（仅本会话有效）。", "我偏好用表格；仅今天有效。", external_source)
         for i, text in enumerate(cases):
             source.thread(f"scope-{i}", text=text)
         scan(con, cfg, TICK)
@@ -1484,20 +1577,22 @@ class CompactTest(IsolatedTest):
         with HTTPStub() as server:
             def respond(payload):
                 """
-                引用真实输入证据分别返回临时画像和可独立确认的长期画像。
+                大多数任务返回错误结构，含独立手机自述的任务返回合法转述。
 
                 @param payload 兼容 API 收到的完整请求。
-                @return 本案例指定的候选响应。
+                @return 对照组候选响应。
                 """
                 entry = next(e for e in request_body(payload)["evidence"] if e["role"] == "user")
-                fact = {"kind": "preference", "text": cases[entry["text"]], "evidence_ids": [entry["id"]]}
-                return completion({"facts": [fact]})
+                if entry["text"] != external_source:
+                    return completion({"facts": {}})
+                return completion({"facts": [{"kind": "preference", "text": external_pref, "evidence_ids": [entry["id"]]}]})
 
             server.respond = respond
-            cfg = self.external(server, budget={"failure_threshold": 10})
+            cfg = self.external(server)
             result = distill(con, cfg, TICK + 2, clock=lambda: TICK + 2)
             self.assertEqual((result["provider_calls"], result["facts_created"], result["reasons"]),
                              (6, 2, {"E_CANDIDATE_INVALID": 5}))
+            self.assertEqual(result["filtered_reasons"], {"schema_invalid": 5})
         self.assertCountEqual(self.ws.query("SELECT kind,body,status,origin FROM facts"), [
             ("preference", fallback_pref, "active", "rule_only"),
             ("preference", external_pref, "active", "openai_compatible"),
@@ -1808,6 +1903,58 @@ class CompactTest(IsolatedTest):
             render_all(con, cfg, TICK + 2)
             self.assertFalse(any(path.exists() for path in paths))
 
+    def test_full_20000_byte_project_brief_passes_through_both_cli_selectors(self):
+        """
+        以真实 loopback 结果存满 20 KB 四栏，CLI 两种选择方式不再缩短任何正文。
+
+        @return 无。
+        """
+        w = self.ws
+        cfg, con = self.memory()
+        project = self.project(con, "full-body")
+        self.add(con, cfg, project, "合成简报依据。", at=now_ms() - 20)
+        size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode())
+        sections = {"position": "", "architecture": '结构 "配置" \\ 舱。\n保持四栏。',
+                    "deliverables": "合成产物𠀀。", "open_items": "仍需复核。"}
+        remaining = 20000 - size(sections)
+        sections["position"] = "核" * (remaining // 3) + "x" * (remaining % 3)
+        self.assertEqual(size(sections), 20000)
+
+        def reply(payload):
+            """
+            返回精确满额项目正文；关联全局使用正常主线候选。
+
+            @param payload 待解析的本机 HTTP 请求。
+            @return 合成的供应商响应及用量。
+            """
+            packet = request_body(payload)
+            result = candidate(packet)
+            if packet["scope"] == "project":
+                result["brief"] = sections
+            return completion(result)
+
+        key = project["project_key"]
+        with HTTPStub() as server:
+            server.respond = reply
+            self.external(server)
+            report, raw = w.call("compact", "--project", key, "--force")
+            self.assertEqual((report["provider_calls"], report["fallback"], report["filtered_reasons"]), (2, 0, {}))
+            self.assertLessEqual(len(raw), 16000)
+            (stored, mode), = w.query("SELECT brief_json,mode FROM briefs WHERE project_id=?", (project["id"],))
+            self.assertEqual((len(stored.encode()), json.loads(stored), mode), (20000, sections, "external"))
+            for args in (("--project", key), ("--cwd", project["root"])):
+                found, raw = w.call("brief", *args)
+                self.assertEqual(found["brief"], sections)
+                self.assertTrue(raw.endswith(b"\n"))
+                self.assertLessEqual(len(raw), 40000)
+
+            sections["position"] += "x"
+            report = w.call("compact", "--project", key, "--force")[0]
+            self.assertEqual((report["fallback"], report["filtered_reasons"], report["degraded"]), (0, {"truncated": 1}, False))
+            self.assertEqual(w.query("SELECT limited FROM briefs WHERE project_id=?", (project["id"],)), [(1,)])
+            self.assertEqual(w.query("SELECT error_code FROM usage_ledger WHERE compact_project_id=? ORDER BY id", (project["id"],)),
+                             [(None,), ("FILTERED:truncated=1",)])
+
     def test_project_byte_limit_and_global_all_or_local(self):
         """
         项目只发送完整可装包的事实，全局先缩减每个项目再拒绝漏项目外发。
@@ -2024,6 +2171,153 @@ class CompactTest(IsolatedTest):
             self.assertEqual([request_body(r[3])["scope"] for r in server.requests], ["project", "global"])
             retry = self.run_compact(con, cfg, TICK + 2, selected=p["id"], force=True)
             self.assertEqual(retry["items"][0]["provider_calls"], 0)
+            options = {"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "model": "fixture-model", "compact_model": "C"}}
+            previous = len(server.requests)
+            cfg = self.ws.configure(distill=options, budget={"daily_calls": previous})
+            blocked = self.run_compact(con, cfg, TICK + 3, selected=p["id"], force=True)
+            self.assertEqual((blocked["provider_calls"], blocked["items"][0]["reason"]), (0, "budget_exhausted"))
+            self.assertEqual(len(server.requests), previous)
+            cfg = self.ws.configure(distill=options)
+            switched = self.ws.call("compact", "--force", "--project", p["project_key"])[0]
+            self.assertEqual((switched["items"][0]["action"], switched["items"][0]["provider_calls"]), ("external", 1))
+            first, latest = self.ws.query("SELECT model,compact_key,state FROM usage_ledger WHERE compact_project_id=? ORDER BY id",
+                                          (p["id"],))
+            self.assertEqual((first[0], first[2], latest[0], latest[2]), ("fixture-model", "unknown", "C", "settled"))
+            self.assertEqual(first[1], latest[1])
+
+    def test_preexisting_primary_circuit_chooses_compact_fallback_without_extending_cutoff(self):
+        """
+        历史蒸馏故障使归并首选熔断，预演无写入，真实只占备选且沿用旧截止时间。
+
+        @return 无。
+        """
+        from easy_memory.diagnostics import record_heartbeat, status
+
+        local, con = self.memory()
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, local, overall, "跨项目发布须复核隔离测试结果。")
+        w = self.ws
+        with HTTPStub() as server:
+            server.respond = valid_response
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "distill_model": "independent", "compact_model": "A", "compact_fallback_model": "BBBB"}})
+            manager = BudgetManager(con, cfg)
+            ended = TICK + 3
+            with transaction(con):
+                for i in range(3):
+                    entry, why = manager.reserve(job(con, i), TICK + i, 10, 15, model="A")
+                    self.assertIsNone(why)
+                    manager.settle_entry(entry, TICK + i + 1, None, "E_PROVIDER_HTTP")
+            at = ended + 900_000
+            cutoff = ended + 3_600_000
+            record_heartbeat(cfg, sync_at=at)
+            self.assertTrue(manager.circuit_state(at, model="A")["open"])
+            before = w.snapshot()
+            preview = self.run_compact(con, cfg, at, selected=1, force=True, dry_run=True)
+            self.assertEqual((preview["estimated_provider_calls"], preview["items"][0]["planned_action"]), (1, "external"))
+            self.assertEqual(w.snapshot(), before)
+            self.assertEqual(server.requests, [])
+            actual = self.run_compact(con, cfg, at, selected=1, force=True)
+            self.assertEqual((actual["provider_calls"], actual["fallback"], actual["degraded"], actual["reasons"]), (1, 0, False, {}))
+            self.assertEqual([r[3]["model"] for r in server.requests], ["BBBB"])
+            self.assertEqual(w.query("SELECT model,reserved_in FROM usage_ledger WHERE compact_project_id=1"),
+                             [("BBBB", preview["items"][0]["estimated_input_units"])])
+            self.assertEqual(w.query("SELECT stage,error_code,failed_at,retry_after FROM model_fallbacks"),
+                             [("compact", "circuit_open", ended, cutoff)])
+            state = status(con, cfg, at)
+            self.assertEqual((state["health_warning"]["code"], state["circuit"]["open"]), ("model_fallback", False))
+            self.assertIn("已切换至备选 BBBB", state["health_warning"]["message"])
+            self.run_compact(con, cfg, cutoff - 1, selected=1, force=True)
+            self.run_compact(con, cfg, cutoff, selected=1, force=True)
+            self.assertEqual([r[3]["model"] for r in server.requests], ["BBBB", "BBBB", "A"])
+            self.assertEqual(w.query("SELECT * FROM model_fallbacks"), [])
+
+    def test_compact_fallback_failure_and_storage_rollback_keep_independent_bills(self):
+        """
+        备选失败只产生一次本地回退；备选成功却无法写入时，两笔账目仍真实保留。
+
+        @return 无。
+        """
+        from easy_memory.diagnostics import record_heartbeat, status
+
+        local, con = self.memory()
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, local, overall, "跨项目规则需要安全复核。")
+        w = self.ws
+        with HTTPStub() as server:
+            options = {"base_url": server.base, "distill_model": "distill-fixture", "compact_model": "A", "compact_fallback_model": "B"}
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": options})
+            server.status, server.body = 503, b"{}"
+            failed = self.run_compact(con, cfg, selected=1, force=True)
+            self.assertEqual((failed["provider_calls"], failed["fallback"], failed["reasons"], failed["degraded"]),
+                             (2, 1, {"E_PROVIDER_HTTP": 1}, True))
+            record_heartbeat(cfg, sync_at=TICK)
+            warning = status(con, cfg, TICK)["health_warning"]
+            self.assertIn("回退本地", warning["message"])
+            self.assertNotIn("已切换", warning["message"])
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": options},
+                              budget={"failure_threshold": 1})
+            blocked = self.run_compact(con, cfg, TICK + 1, selected=1, force=True)
+            self.assertEqual((blocked["provider_calls"], blocked["reasons"]), (0, {"circuit_open": 1}))
+
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                **options, "compact_model": "C", "compact_fallback_model": "D"}})
+
+            def respond(payload):
+                """
+                首选在 HTTP 层失败，备选返回具有真实用量的成功文档。
+
+                @param payload loopback 服务收到的实际请求。
+                @return 合约响应或故障正文。
+                """
+                server.status = 503 if payload["model"] == "C" else 200
+                return b"{}" if server.status == 503 else valid_response(payload)
+
+            server.respond = respond
+            before = w.query("SELECT * FROM briefs")
+            con.execute("CREATE TRIGGER fail_backup_store BEFORE INSERT ON briefs BEGIN SELECT RAISE(ABORT,'fixture'); END")
+            with self.assertRaises(EmemError) as error:
+                self.run_compact(con, cfg, TICK + 2, selected=1, force=True)
+            self.assertEqual((error.exception.code, error.exception.details["compact"]["provider_calls"]), ("E_STORAGE", 2))
+            self.assertEqual(w.query("SELECT * FROM briefs"), before)
+            rows = w.query("SELECT model,state,used_in,used_out,error_code,compact_key FROM usage_ledger ORDER BY id")
+            self.assertEqual([row[:5] for row in rows], [
+                ("A", "unknown", None, None, "E_PROVIDER_HTTP"), ("B", "unknown", None, None, "E_PROVIDER_HTTP"),
+                ("C", "unknown", None, None, "E_PROVIDER_HTTP"), ("D", "settled", 42, 7, "E_STORAGE")])
+            self.assertEqual(len({row[-1] for row in rows}), 1)
+
+    def test_failed_compact_primary_never_sends_fallback_after_authorization_changes(self):
+        """
+        首选故障回包前收回外发授权；真实使用仍入账，不向备选发请求，不写过期正文。
+
+        @return 无。
+        """
+        local, con = self.memory()
+        scope = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, local, scope, "必须先检查外发授权。")
+        w = self.ws
+        with HTTPStub() as server:
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "compact_model": "A", "compact_fallback_model": "B"}})
+
+            def revoke(payload):
+                """
+                只修改当前测试目录的合成授权配置，并返回供应商故障。
+
+                @param payload 伪服务收到的请求；测试另行核对实际目标。
+                @return 合成故障正文。
+                """
+                w.configure(distill={"provider": "rule_only"})
+                return b"{}"
+
+            server.status, server.respond = 503, revoke
+            result = self.run_compact(con, cfg, selected=1, force=True)
+            self.assertEqual((result["provider_calls"], result["refreshed"], result["reasons"]), (1, 0, {"snapshot_changed": 1}))
+            self.assertEqual([entry[3]["model"] for entry in server.requests], ["A"])
+            self.assertEqual(w.query("SELECT model,state,error_code FROM usage_ledger"), [("A", "unknown", "E_PROVIDER_HTTP")])
+            self.assertEqual(w.query("SELECT * FROM briefs"), [])
+            self.assertEqual(w.call("status")[0]["model_fallbacks"], [])
 
     def test_stage_one_budget_and_mixed_provider_failures_are_shared(self):
         """
@@ -2039,8 +2333,9 @@ class CompactTest(IsolatedTest):
             manager = BudgetManager(con, cfg)
             first = job(con, 1)
             with transaction(con):
-                manager.reserve(first, TICK, 10, 15)
-                manager.settle(first, TICK, None, "E_PROVIDER_HTTP")
+                entry, reason = manager.reserve(first, TICK, 10, 15, model="fixture-model")
+                self.assertIsNone(reason)
+                manager.settle_entry(entry, TICK, None, "E_PROVIDER_HTTP")
             denied = self.run_compact(con, cfg, selected=p["id"], force=True)
             self.assertEqual((denied["provider_calls"], denied["reasons"]), (0, {"budget_exhausted": 2}))
             cfg = self.external(server, budget={"daily_calls": 0, "monthly_calls": 0})
@@ -2049,18 +2344,19 @@ class CompactTest(IsolatedTest):
             invalid = self.run_compact(con, cfg, TICK + 1, selected=p["id"], force=True)
             self.assertEqual(invalid["reasons"], {"E_CANDIDATE_INVALID": 2})
             self.assertFalse(invalid["degraded"])
-            self.assertEqual(manager.circuit_state(TICK + 1)["failures"], 0)
+            self.assertEqual(manager.circuit_state(TICK + 1, model="fixture-model")["failures"], 0)
             second = job(con, 2)
             with transaction(con):
-                manager.reserve(second, TICK + 2, 10, 15)
-                manager.settle(second, TICK + 2, None, "E_PROVIDER_RATE_LIMIT")
+                entry, reason = manager.reserve(second, TICK + 2, 10, 15, model="fixture-model")
+                self.assertIsNone(reason)
+                manager.settle_entry(entry, TICK + 2, None, "E_PROVIDER_RATE_LIMIT")
             server.status, server.body = 503, b""
             broken = self.run_compact(con, cfg, TICK + 3, selected=p["id"], force=True)
             self.assertEqual(broken["reasons"], {"E_PROVIDER_HTTP": 2})
-            circuit = manager.circuit_state(TICK + 4)
-            self.assertEqual((circuit["open"], circuit["failures"], circuit["until"]), (True, 3, "2026-01-01T06:21:40.013+00:00"))
-            self.assertTrue(manager.circuit_state(TICK + 3 + 21_600_000 - 1)["open"])
-            self.assertFalse(manager.circuit_state(TICK + 3 + 21_600_000)["open"])
+            circuit = manager.circuit_state(TICK + 4, model="fixture-model")
+            self.assertEqual((circuit["open"], circuit["failures"], circuit["until"]), (True, 3, "2026-01-01T01:21:40.013+00:00"))
+            self.assertTrue(manager.circuit_state(TICK + 3 + 3_600_000 - 1, model="fixture-model")["open"])
+            self.assertFalse(manager.circuit_state(TICK + 3 + 3_600_000, model="fixture-model")["open"])
             self.add(con, cfg, p, "新输入也要等冷却", at=TICK + 5)
             blocked = self.run_compact(con, cfg, TICK + 5, selected=p["id"], force=True)
             self.assertEqual((blocked["provider_calls"], blocked["reasons"]), (0, {"circuit_open": 2}))
@@ -2078,7 +2374,7 @@ class CompactTest(IsolatedTest):
 class CompactProtocolTest(IsolatedTest):
 
     """
-    直接调用真实协议校验器，以孤立样本覆盖整批拒绝及精确容量。
+    直接调用真实协议校验器，独立覆盖逐条过滤、整份失败和精确容量。
 
     @since 2026-12-28
     @author Easy Coding With Qoder
@@ -2095,39 +2391,64 @@ class CompactProtocolTest(IsolatedTest):
                              "manual" if i == 8 else "rule_only", "需核对 src/core.py", str(i), AT + i, AT)
                              for i in range(1, size + 1)))
 
-    def test_v031_ac02_canonical_and_summary_byte_edges(self):
+    def test_exact_global_capacity_and_temperature_independent_clipping(self):
         """
-        独立构造多字节、JSON 转义和清洗前空白的精确边界。
+        实发画像和主线支撑精确边界；三种容量裁剪同一次结果只计一笔。
 
         @return 无。
         """
-        size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
-        packet = CompactPacket("global", projects=(CompactProject("p_fixture", (), AT),))
-        summary = "甲" * 265 + '"xy"z'
-        self.assertEqual(len(summary.encode()), 800)
-        body = {"preferences": "", "workstreams": [{"project": "p_fixture", "summary": summary}]}
-        body["preferences"] = "p" * (10000 - size(body))
+        size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode())
+        projects = tuple(CompactProject(f"p_{i}", (), AT - i) for i in range(8))
+        packet = CompactPacket("global", self.packet(1).facts, projects)
+        profile = "偏" * 1064 + '\U00020000"'
+        summary = "甲" * 397 + '\U00020000"x"yz'
+        self.assertEqual((size(profile), len(summary.encode())), (3200, 1200))
+        work = [{"project": p.key, "summary": summary} for p in projects[:5]]
+        work.append({"project": projects[5].key, "summary": ""})
+        body = {"preferences": profile, "workstreams": work}
+        remainder = 10000 - size(body)
+        work[-1]["summary"] = "末" * (remainder // 3) + "x" * (remainder % 3)
         self.assertEqual(size(body), 10000)
-        ok = validate_compact_result({"retirements": [], "brief": body}, packet)
-        self.assertEqual((len(ok.brief_json.encode()), json.loads(ok.brief_json)), (10000, body))
-        for bad in ({**body, "preferences": body["preferences"] + " "},
-                    {"preferences": "合成偏好", "workstreams": [{"project": "p_fixture", "summary": summary + " "}]}):
-            with self.assertRaises(EmemError) as refused:
-                validate_compact_result({"retirements": [], "brief": bad}, packet)
-            self.assertEqual(refused.exception.code, "E_CANDIDATE_INVALID")
+        counts = Counter()
+        exact = validate_compact_result({"retirements": [], "brief": body}, packet, filtered_reasons=counts)
+        self.assertEqual((len(exact.brief_json.encode()), json.loads(exact.brief_json), counts), (10000, body, {}))
 
-        project = CompactPacket("p_fixture")
-        sections = {**PROJECT_BODY, "position": ""}
-        sections["position"] = "x" * (3072 - size(sections))
-        result = validate_compact_result({"retirements": [], "brief": sections}, project)
-        self.assertEqual(len(result.brief_json.encode()), 3072)
-        sections["position"] += "x"
-        with self.assertRaises(EmemError):
-            validate_compact_result({"retirements": [], "brief": sections}, project)
+        over = {"preferences": profile + "x", "workstreams": [
+            {"project": p.key, "summary": summary + "x"} for p in reversed(projects)]}
+        result = validate_compact_result({"retirements": [], "brief": over}, packet, filtered_reasons=counts)
+        checked = json.loads(result.brief_json)
+        keys = [item["project"] for item in checked["workstreams"]]
+        self.assertEqual((result.limited, counts), (True, {"truncated": 1}))
+        self.assertEqual(keys, [p.key for p in projects[:5]])
+        self.assertLessEqual(size(checked), 10000)
+        self.assertLessEqual(size(checked["preferences"]), 3200)
+        self.assertTrue(checked["preferences"].endswith("…"))
+        for item in checked["workstreams"]:
+            self.assertLessEqual(len(item["summary"].encode()), 1200)
+            self.assertTrue(item["summary"].endswith("…"))
+
+    def test_project_budget_keeps_short_sections_and_clips_long_sections_safely(self):
+        """
+        四栏共享规范 JSON 预算，完整句优先，无标点时保留 UTF-8 前缀；空栏用占位。
+
+        @return 无。
+        """
+        packet = self.packet(4)
+        sections = {"position": "必须保留这一整句。\n" + "望" * 6500,
+                    "architecture": "核验", "deliverables": "", "open_items": '"\\' * 3000 + "𠀀" * 2000}
+        counts = Counter()
+        result = validate_compact_result({"retirements": [], "brief": sections}, packet, filtered_reasons=counts)
+        body = json.loads(result.brief_json)
+        self.assertEqual((body["position"], body["architecture"], body["deliverables"]),
+                         ("必须保留这一整句。", "核验", "暂无可核实记录。"))
+        self.assertTrue(body["open_items"].endswith("…"))
+        self.assertGreater(len(body["open_items"]), 2000)
+        self.assertLessEqual(len(result.brief_json.encode()), 20000)
+        self.assertEqual((result.limited, counts), (True, {"truncated": 1}))
 
     def test_retirement_limits_and_invalid_relationships(self):
         """
-        覆盖五个淘汰容量边界、顺序、人工限制及同批环链。
+        五个额度边界和关系矩阵只保留首条有效关系；反向链与跨项目同样无效。
 
         @return 无。
         """
@@ -2137,47 +2458,75 @@ class CompactProtocolTest(IsolatedTest):
             target = min(8, size) if size <= 8 else size
             start = 9 if size >= 80 else 1
             rows = [{"old_id": f"a{i}", "replaced_by": f"a{target}"} for i in range(start, start + maximum)]
-            accepted = validate_compact_result(candidate(packet.payload(), rows), packet)
-            self.assertEqual(len(accepted.retirements), maximum)
-            with self.assertRaises(EmemError):
-                validate_compact_result(candidate(packet.payload(), [*rows, {"old_id": "a1", "replaced_by": f"a{target}"}]), packet)
+            counts = Counter()
+            extra = {"old_id": f"a{start + maximum}", "replaced_by": f"a{target}"}
+            accepted = validate_compact_result(candidate(packet.payload(), [*rows, extra]), packet, filtered_reasons=counts)
+            self.assertEqual((len(accepted.retirements), counts), (maximum, {"invalid_retirement": 1}))
         packet = self.packet(12)
-        for pairs in (((1, 99),), ((1, 7),), ((2, 1),), ((1, 1),), ((8, 9),),
-                      ((1, 2), (1, 3)), ((1, 2), (2, 3)), ((1, 2), (2, 1))):
+        for pairs, expected in ((((1, 99),), ()), (((1, 7),), ()), (((2, 1),), ()), (((1, 1),), ()), (((8, 9),), ()),
+                                (((1, 2), (1, 3)), ((1, 2),)), (((1, 2), (2, 3)), ((1, 2),)),
+                                (((2, 3), (1, 2)), ((2, 3),)), (((1, 2), (2, 1)), ((1, 2),))):
             rows = [{"old_id": f"a{a}", "replaced_by": f"a{b}"} for a, b in pairs]
-            with self.subTest(pairs=pairs), self.assertRaises(EmemError) as refused:
-                validate_compact_result(candidate(packet.payload(), rows), packet)
-            self.assertEqual(refused.exception.code, "E_CANDIDATE_INVALID")
+            counts = Counter()
+            with self.subTest(pairs=pairs):
+                accepted = validate_compact_result(candidate(packet.payload(), rows), packet, filtered_reasons=counts)
+                self.assertEqual([(r.old_id, r.replaced_by) for r in accepted.retirements], list(expected))
+                self.assertEqual(counts, {"invalid_retirement": 1})
         first, second = packet.facts[:2]
         other = CompactFact(second.id, second.alias, 43, second.kind, second.origin, second.text, second.digest, second.occurred_at, AT)
         cross = CompactPacket(packet.project, (first, other, *packet.facts[2:]))
-        with self.assertRaises(EmemError):
-            validate_compact_result(candidate(cross.payload(), [{"old_id": "a1", "replaced_by": "a2"}]), cross)
+        result = validate_compact_result(candidate(cross.payload(), [{"old_id": "a1", "replaced_by": "a2"}]), cross)
+        self.assertEqual(result.retirements, ())
 
-    def test_invalid_documents_and_global_keys_refuse_entire_candidate(self):
+    def test_compact_whole_failures_and_safe_output_paths(self):
         """
-        确认内容级错误不被清洗成有效正文，也不允许全局引用包外项目。
+        缺字段、全空、非法 JSON 或硬敏感整份拒绝；可脱敏路径和扩展字段不误拒。
 
         @return 无。
         """
         packet = self.packet(8)
-        valid = candidate(packet.payload(), [{"old_id": "a1", "replaced_by": "a8"}])
-        invalid = ["{", "```json\n" + json.dumps(valid) + "\n```", '{"retirements":[],"retirements":[],"brief":{}}',
-                   '{"retirements":[],"brief":NaN}', {**valid, "extra": 0}]
-        invalid += [{**valid, "brief": {**PROJECT_BODY, "position": value}} for value in (
-            "# 伪造标题", "围栏\n```\n隐藏内容", "伪造 src/absent.py", "x" * 3072, "\ud800", "api_key=fixtureonly0011223344556677")]
-        for value in invalid:
-            with self.subTest(case=repr(value)[:45]), self.assertRaises(EmemError) as refused:
-                validate_compact_result(value, packet)
-            self.assertEqual(refused.exception.code, "E_CANDIDATE_INVALID")
-        good = validate_compact_result({**valid, "brief": {**PROJECT_BODY, "architecture": "核对 src/core.py"}}, packet)
-        self.assertEqual((len(good.retirements), json.loads(good.brief_json)["architecture"]), (1, "核对 src/core.py"))
-        global_packet = CompactPacket("global", projects=(CompactProject("p_visible", tuple(PROJECT_BODY.items()), AT),))
-        for keys in (("p_excluded",), ("p_visible", "p_visible"), ("p_unknown",)):
-            body = {"preferences": "全局规则", "workstreams": [{"project": key, "summary": "主线"} for key in keys]}
-            with self.subTest(keys=keys), self.assertRaises(EmemError):
-                validate_compact_result({"retirements": [], "brief": body}, global_packet)
-        for summary in ("这" * 267, " " * 800 + "额外"):
-            body = {"preferences": "全局规则", "workstreams": [{"project": "p_visible", "summary": summary}]}
-            with self.assertRaises(EmemError):
-                validate_compact_result({"retirements": [], "brief": body}, global_packet)
+        relation = {"old_id": "a1", "replaced_by": "a8"}
+        valid = candidate(packet.payload(), [relation])
+        secret = "Bearer " + "fixtureonly0011223344556677"
+        cases = [(raw, "json_invalid") for raw in ('{', '{"retirements":[],"retirements":[],"brief":{}}',
+                                                   '{"retirements":[],"brief":NaN}', '{"brief":{}}[]')]
+        cases += [(value, "schema_invalid") for value in ({**valid, "retirements": {}}, {**valid, "brief": {}},
+                  {**valid, "brief": {**PROJECT_BODY, "position": "\ud800"}},
+                  {**valid, "brief": dict.fromkeys(PROJECT_BODY, "暂无可核实记录。")} )]
+        cases += [({**valid, "brief": {**PROJECT_BODY, "position": secret}}, "sensitive_output"),
+                  ({**valid, "retirements": [{**relation, "old_id": "a99", "reason": secret}]}, "sensitive_output")]
+        for value, cause in cases:
+            counts = Counter()
+            with self.subTest(cause=cause), self.assertRaises(EmemError) as refused:
+                validate_compact_result(value, packet, filtered_reasons=counts)
+            self.assertEqual((refused.exception.code, counts), ("E_CANDIDATE_INVALID", {cause: 1}))
+        paths = {"position": "打开 /Users" + "/fixture/a.py", "architecture": "读取 /home" + "/fixture/b.py",
+                 "deliverables": "复核 C:\\Users" + r"\fixture\c.py", "open_items": "  "}
+        fenced = "  ```JSON\r\n" + json.dumps({**valid, "brief": {**paths, "ignored": []}}, ensure_ascii=False) + "\r\n```  "
+        accepted = validate_compact_result(fenced, packet)
+        self.assertEqual((len(accepted.retirements), json.loads(accepted.brief_json)), (1, {
+            "position": "打开 ~/a.py", "architecture": "读取 ~/b.py", "deliverables": r"复核 ~\c.py",
+            "open_items": "暂无可核实记录。",
+        }))
+
+    def test_no_fabricated_profile_and_first_valid_workstream_wins(self):
+        """
+        无实发画像时第一栏只给占位；空、非法类型和重复主线各计首因。
+
+        @return 无。
+        """
+        packet = CompactPacket("global", projects=(CompactProject("p_visible", (), AT),))
+        rows = [{"project": "p_visible", "summary": "  "}, {"project": "p_visible", "summary": None},
+                {"project": "p_visible", "summary": "合法主线。", "ignored": 1},
+                {"project": "p_visible", "summary": "后到重复。"}, {"project": "p_unknown", "summary": "无真实项目。"}]
+        counts = Counter()
+        result = validate_compact_result({"retirements": [], "brief": {"preferences": "模型生成的画像。", "workstreams": rows}},
+                                         packet, filtered_reasons=counts)
+        self.assertEqual((counts, result.limited), ({"invalid_workstream": 4}, False))
+        self.assertEqual(json.loads(result.brief_json), {"preferences": "暂无可核实记录。", "workstreams": [
+            {"project": "p_visible", "summary": "合法主线。"},
+        ]})
+        supported = CompactPacket("global", self.packet(1).facts, packet.projects)
+        with self.assertRaises(EmemError) as empty:
+            validate_compact_result({"retirements": [], "brief": {"preferences": "", "workstreams": []}}, supported)
+        self.assertEqual(empty.exception.details["reason"], "schema_invalid")

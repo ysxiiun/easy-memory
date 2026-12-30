@@ -484,9 +484,9 @@ def extract_paths(text: str) -> set[str]:
 
 def extract_compact_paths(text: str) -> set[str]:
     """
-    为整理输入与输出统一核验路径与文件名；带空格的反引号文件名不可拆开。
+    为外发复核提取文件引用；带空格的反引号文件名不可拆开。
 
-    @param text 本轮发送材料或待核验正文。
+    @param text 待外发的清洗前或清洗后文本。
     @return 去除行号并保留大小写的本地文件引用，不含普通网址。
     """
     visible = normalize_visible_text(text).replace("\\", "/")
@@ -586,16 +586,19 @@ def content_digest(role: str, text: str, sensitive: bool = False) -> str:
     return digest([role, text, "local" if sensitive else "text"])
 
 
-def build_packet(project: str, rows, max_candidates: int, *, sensitive: bool = False) -> EvidencePacket:
+def build_packet(project: str, rows, max_candidates: int, *, sensitive: bool = False,
+                 excerpt_bytes: int | None = 1024) -> EvidencePacket:
     """
-    按持久化 seq 构建任务证据包，压缩正文但不重新分配编号。
+    按持久化序号构建证据包；本地可使用完整清洁摘录，外发默认保持单条 1024 字节。
 
-    @param project 匿名项目 key。
-    @param rows 联接 job_events 的可用证据行。
+    @param project 匿名项目键。
+    @param rows 联接 job_events 的可用证据行，摘录已清洗。
     @param max_candidates 单包候选份数上限。
     @param sensitive 会话或包上下文是否禁止外发。
-    @return 适配器协议可用的证据包。
+    @param excerpt_bytes 单条摘录的字节上限；None 表示本地使用完整摘录。
+    @return 编号与实际证据一致的证据包。
     """
-    evidence = tuple(Evidence(f"e{r['seq']}", r["role"], clip_bytes(r["excerpt"], 1024), r["id"])
+    evidence = tuple(Evidence(f"e{r['seq']}", r["role"],
+                              r["excerpt"] if excerpt_bytes is None else clip_bytes(r["excerpt"], excerpt_bytes), r["id"])
                      for r in rows if r["excerpt"])
     return EvidencePacket(project, evidence, max_candidates, sensitive)

@@ -5,7 +5,6 @@ Stage 2 的整理节奏、匿名输入、预占及原子提交。
 @author Easy Coding With Qoder
 """
 
-import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -14,11 +13,10 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from posixpath import normpath
-from urllib.parse import urlparse
+from urllib.parse import unquote, unquote_plus, urlparse
 
 from .briefs import (
-    BriefInput, active_projects, clip_section, collect_inputs, fit_global, local_brief, profile_rows, profile_text,
-    project_projection,
+    BriefInput, active_projects, clip_section, collect_inputs, fit_global, local_brief, profile_rows, project_projection,
 )
 from .budget import BudgetManager, recover_interrupted_calls
 from .config import Config, _case_insensitive, _same_directory, load_config, normalize_project_name
@@ -39,7 +37,7 @@ from .schema import schema_version
 from .sources import SOURCES
 from .sources.t3_sqlite import is_local_project
 from .util import canonical_json, conservative_units, digest, now_ms
-from .validation import EMPTY_SECTION, PROJECT_SECTIONS, local_path, statement_key, summary_sentences, validate_compact_result
+from .validation import EMPTY_SECTION, PROJECT_SECTIONS, filtered_error_code, local_path, validate_compact_result
 
 RESPONSE_BYTES = 16000
 FORMAL = {"count", "interval", "force", "project_refresh"}
@@ -51,6 +49,8 @@ ASCII_ID_END = r"(?![A-Za-z0-9_-])"
 ROOT_SPELLING = re.compile(r"/++")
 ROOT_CHAR = re.compile(rf"""[^\s{CJK_PUNCTUATION}`"'<>{{}}]""")
 ROOT_VARIANT = re.compile(r"/(?:/|\.\.?(?:/|\Z))")
+URL_FIELD_SEPARATOR = re.compile(r"[;&?#]")
+URL_VALUE_SEPARATOR = re.compile(r"[;=&?#]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +83,27 @@ class RequestPlan:
         return digest(["compact-v1", self.packet.scope, self.packet.project,
                        sorted((f.id, f.digest) for f in self.packet.facts),
                        sorted((p.key, digest([p.sections, p.latest_at])) for p in self.packet.projects)])
+
+
+@dataclass(frozen=True, slots=True)
+class CompactAttempt:
+
+    """
+    一次归并外部尝试的结果，区分发送状态、可信用量和业务候选。
+
+    @param result 已校验的简报候选，失败时为空。
+    @param usage 可信用量；发送但不明时为空。
+    @param reason 实际错误码或未发送的授权变化原因。
+    @param sent 请求是否已发出或可能已发出。
+    @param ended_at 调用结束的 UTC 毫秒，用于独立结算和冷却。
+    @return 不可变的单次尝试结果。
+    """
+
+    result: CompactResult | None
+    usage: Usage | None
+    reason: str | None
+    sent: bool
+    ended_at: int
 
 
 def _root_patterns(root: str, home: Path) -> set[str]:
@@ -215,12 +236,13 @@ def _source_identity_hits(con, texts: set[str]) -> set[str]:
             if fragments & matches or any(literal in text for literal in literals)}
 
 
-def _root_references(text: str) -> Iterator[str]:
+def _root_references(text: str, *, decoded: bool = False) -> Iterator[str]:
     """
-    收集需做目录身份归一化的本地拼写和网址路径，不按网址主机解释本地根。
+    收集待核对登记根的路径视图，先拆原字段再做单次百分号解码。
 
-    @param text 待外发的原文或清洗结果。
-    @return 保留完整平衡括号的本地拼写及 URL 的路径部分。
+    @param text 待外发的原文、清洗结果或其一次解码视图。
+    @param decoded 是否已整段解码；此时只提取路径，不再次解码 URL 组件。
+    @return 本地路径变体，以及尚未解码时的 URL 组件和参数值视图。
     """
     end = 0
     for start in ROOT_SPELLING.finditer(text):
@@ -231,42 +253,80 @@ def _root_references(text: str) -> Iterator[str]:
         if ROOT_VARIANT.search(path):
             yield path
 
+    if decoded:
+        yield from (value for value in URL_VALUE_SEPARATOR.split(text)[1:]
+                    if value.startswith(("/", "~/")) and ROOT_VARIANT.search(value))
+        return
+
+    # 编码分隔符属于路径值，解码后再拆会丢失归一化所需的路径前缀。
+    for field in re.split(r"[\s?&;#]+", text):
+        value = field.split("=", 1)[-1]
+        trimmed = value.lstrip("`\"'([{<“‘「『【《〈（").rstrip("`\"')]}>,.:!" + CJK_PUNCTUATION)
+        for form in filter(None, (value, trimmed)):
+            for path in (unquote(form), unquote_plus(form)):
+                if path.startswith(("/", "~/")) and ROOT_VARIANT.search(path):
+                    yield path
+
     for left, right in _iter_url_spans(text):
         url = text[left:right]
+        yield unquote(url)
         prefix, scheme_sep, _ = url.partition("://")
         if not url.startswith("//") and (not scheme_sep or "/" in prefix):
             url = "//" + url
-        with suppress(ValueError):
-            if path := urlparse(url).path:
-                yield path
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
+        if parsed.path:
+            yield parsed.path
+            yield unquote(parsed.path)
+
+        for part, decoders in ((parsed.params, (unquote,)), (parsed.query, (unquote, unquote_plus)),
+                               (parsed.fragment, (unquote,))):
+            if not part:
+                continue
+            yield part
+            # 在解码前也拆出完整值，避免把值内编码的分隔符误当边界。
+            values = [field.split("=", 1)[-1] for field in URL_FIELD_SEPARATOR.split(part) if field]
+            for decode in decoders:
+                decoded = decode(part)
+                yield decoded
+                yield from (decode(value) for value in values if value)
+                yield from filter(None, URL_VALUE_SEPARATOR.split(decoded))
 
 
-def _outgoing_text(raw: str, config: Config, root: Path | None, identities: re.Pattern[str],
-                   allowed_paths: set[str] | None) -> str | None:
+def _outgoing_text(raw: str, config: Config, root: Path | None, identities: re.Pattern[str]) -> str | None:
     """
-    为原子事实、复用正文及缩略投影使用同一套匿名和路径检查。
+    对事实、复用正文和缩略投影保护真实身份与本机路径；普通相对引用无需逐字佐证。
 
-    @param raw 本轮待出包文本。
+    @param raw 清洗前待出包的文本。
     @param config 用于额外屏蔽运行根的配置。
     @param root 项目根；全局作用域用 None。
     @param identities 不可出包的真实标识匹配器。
-    @param allowed_paths 本轮证据支持的路径；人工事实正文无需另查支持时为 None。
     @return 安全规范正文，不可外发时为 None。
     """
     text = sanitize_text(raw, home=config.home, project=root)
     if not text.text or text.sensitive:
         return None
 
-    views = (raw,) if text.text == raw else (raw, text.text)
-    if any(identities.search(view) for view in views) or ABS_REFERENCE.search(without_compact_urls(text.text)):
+    views = {raw, text.text}
+    identity_views = {value for view in views for value in (view, unquote(view), unquote_plus(view))}
+    if any(identities.search(view) for view in identity_views) or ABS_REFERENCE.search(without_compact_urls(text.text)):
         return None
-    paths = set().union(*(extract_compact_paths(view) for view in views))
-    absolute = {path for path in paths if local_path(path)}
+    absolute = {path for view in views for path in extract_compact_paths(view) if local_path(path)}
+    if absolute:
+        return None
 
+    variants = {path for view in views for path in _root_references(view)}
+    for view in identity_views - views:
+        variants.update(extract_compact_paths(view))
+        variants.update(_root_references(view, decoded=True))
+    # 保留 ..，以免折叠路径时抹掉它前面的登记根。
+    collapsed = {("/" if path.startswith("/") else "") + "/".join(part for part in path.split("/") if part and part != ".")
+                 for path in variants}
     # POSIX 对恰好两条前导斜杠可能保留原样；此处统一与登记的本机根比较。
-    variants = absolute | {path for view in views for path in _root_references(view)}
     normalized = {normpath("/" + path.lstrip("/") if path.startswith("/") else path) for path in variants}
-    if absolute or any(map(identities.search, normalized)) or allowed_paths is not None and paths - allowed_paths:
+    if any(map(identities.search, variants | collapsed | normalized)):
         return None
     return text.text
 
@@ -298,8 +358,7 @@ def _eligible(item: BriefInput, config: Config, identities: re.Pattern[str], una
                or (e["sid"] is not None and (e["sid"] in unavailable or e["session_project"] != item.pid
                    or e["state"] not in {"ready", "clean"} or e["session_sensitive"])) for e in proofs):
             continue
-        paths = None if fact["origin"] == "manual" else set().union(*(extract_compact_paths(e["excerpt"]) for e in proofs))
-        if text := _outgoing_text(fact["body"], config, root, identities, paths):
+        if text := _outgoing_text(fact["body"], config, root, identities):
             qualified.append({**dict(fact), "body": text})
     return qualified
 
@@ -367,26 +426,24 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
     if rows and not pack.facts:
         return RequestPlan(pack, limited=True, reason="input_limit")
 
-    # 正式正文的路径只由当前合格事实支撑，不能自行给旧引用背书。
     materials = {}
     for p, allowed in children:
         root = Path(p.project["root"])
-        paths = set().union(*(extract_compact_paths(f["body"]) for f in allowed))
         full = p.body
         if (full is None or p.stored["mode"] == "provisional" or len(allowed) != len(p.facts)
-                or any(full[key] in blocked_texts or _outgoing_text(full[key], config, root, identities, paths) != full[key]
+                or any(full[key] in blocked_texts or _outgoing_text(full[key], config, root, identities) != full[key]
                        for key in PROJECT_SECTIONS)):
             full = None
-        materials[p.pid] = (root, paths, full, max(f["occurred_at"] for f in allowed))
+        materials[p.pid] = (root, full, max(f["occurred_at"] for f in allowed))
 
     projection_limited = False
     if children:
-        children.sort(key=lambda pair: recency_key(materials[pair[0].pid][3], pair[0].key))
+        children.sort(key=lambda pair: recency_key(materials[pair[0].pid][2], pair[0].key))
         blank = "" if EMPTY_SECTION in blocked_texts or identities.search(EMPTY_SECTION) else EMPTY_SECTION
         for cap in (None, 720, 360, 180, 90, 48):
             inputs, projection_limited = [], False
             for p, allowed in children:
-                root, paths, full, latest = materials[p.pid]
+                root, full, latest = materials[p.pid]
                 if full is not None and cap is None:
                     body, omitted = full, bool(p.stored["limited"])
                 else:
@@ -398,7 +455,7 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
                     for key, text in body.items():
                         if full is not None and text == full[key]:
                             continue
-                        safe = _outgoing_text(text, config, root, identities, paths)
+                        safe = _outgoing_text(text, config, root, identities)
                         body[key] = safe or blank
                         omitted |= safe is None
                 projection_limited |= omitted
@@ -516,23 +573,23 @@ def _store(con, item: BriefInput, result: CompactResult, mode: str, now: int, pr
     bump_revision(con)
 
 
-def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], trigger: str, provider,
+def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], trigger: str,
              budget: BudgetManager, adapter, clock, external_allowed: bool, detail: dict) -> None:
     """
-    处理一个作用域，在外部调用前后以不同短事务预占与提交。
+    为每个作用域独立选路与预占，首选确有供应商故障时才尝试一次备选。
 
     @param con 不跨 I/O 持事务的 SQLite 写连接。
     @param config 本轮方案的当前配置。
     @param item 本轮待处理作用域和快照。
     @param projects 关联的活跃项目输入。
     @param trigger 当前稳定触发标签。
-    @param provider 选中的供应商。
     @param budget 两阶段共用账本。
     @param adapter 实际外发前使用的来源复核适配器。
     @param clock 每个阶段的实际 UTC 毫秒时钟。
     @param external_allowed 当前同步是否允许真实发送。
     @param detail 原地更新实际执行结果的明细。
     @return 无。
+    @throws EmemError 本地整理或适配器配置无法安全处理。
     @throws sqlite3.Error 数据库事务异常，不伪装为成功降级。
     """
     now = clock()
@@ -546,30 +603,63 @@ def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], 
         return
 
     reason = None
-    if trigger in FORMAL and provider.name != "rule_only":
-        reason = _provider_config_reason(provider) if external_allowed else "snapshot_changed"
-        if reason is None:
-            checked, unavailable = set(), set()
-            plan = _build_packet(con, item, projects, provider, config, unavailable)
-            while not plan.reason:
-                rejected = _unverified(plan, adapter, config, clock(), checked)
-                if not rejected:
-                    break
-                unavailable.update(rejected)
-                plan = _build_packet(con, item, projects, provider, config, unavailable)
-            detail["limited"] = plan.limited
-            reason = plan.reason
+    if trigger in FORMAL and budget.provider != "rule_only":
+        if not external_allowed:
+            reason = "snapshot_changed"
+        else:
+            route = budget.select_model("compact", now)
+            slots = budget.models["compact"]
+            targets = (route.model,)
+            if route.model == slots["primary"] and slots["fallback"]:
+                targets += (slots["fallback"],)
+            filtered: Counter[str] = Counter()
+            detail["filtered_reasons"] = filtered
 
-        if reason is None:
-            now = clock()
-            with transaction(con):
-                current = collect_inputs(con, config, now).get(item.pid)
-                if not _same_config(config) or current is None or current.source_hash != item.source_hash:
-                    detail["reason"] = "snapshot_changed"
-                    return
-                ledger, reason = budget.reserve_compact(item.pid, plan.key, now, plan.units, config.limits.max_output_tokens)
-            if ledger is not None:
-                _request(con, config, item, plan, provider, budget, ledger, adapter, clock, now, detail)
+            for index, model in enumerate(targets):
+                provider = make_distiller(config, model=model)
+                reason = _provider_config_reason(provider)
+                if not index and route.circuit["open"] and reason is None:
+                    reason = "circuit_open"
+                if reason is not None:
+                    break
+
+                checked, unavailable = set(), set()
+                plan = _build_packet(con, item, projects, provider, config, unavailable)
+                while not plan.reason:
+                    rejected = _unverified(plan, adapter, config, clock(), checked)
+                    if not rejected:
+                        break
+                    if index:
+                        detail["reason"] = "snapshot_changed"
+                        return
+                    unavailable.update(rejected)
+                    plan = _build_packet(con, item, projects, provider, config, unavailable)
+                detail["limited"], reason = plan.limited, plan.reason
+                if reason is not None:
+                    break
+
+                now = clock()
+                with transaction(con):
+                    current = collect_inputs(con, config, now).get(item.pid)
+                    if not _same_config(config) or current is None or current.source_hash != item.source_hash:
+                        detail["reason"] = "snapshot_changed"
+                        return
+                    ledger, reason = budget.reserve_compact(item.pid, plan.key, now, plan.units,
+                                                            config.limits.max_output_tokens, model=model)
+                    if ledger is not None and not index:
+                        budget.record_preempted("compact", route)
+                if ledger is None:
+                    break
+
+                attempt = _request(config, plan, provider, clock, now, filtered)
+                detail["provider_calls"] += int(attempt.sent)
+                if not index and len(targets) == 2 and (attempt.reason or "").startswith("E_PROVIDER_"):
+                    budget.settle_for_fallback("compact", ledger, attempt.ended_at, attempt.usage, attempt.reason)
+                    if not _same_config(config) or _unverified(plan, adapter, config, attempt.ended_at, set()):
+                        detail["reason"] = "snapshot_changed"
+                        return
+                    continue
+                _commit_request(con, config, item, plan, model, budget, ledger, attempt, adapter, clock, detail)
                 return
 
     mode = "provisional" if trigger == "changed" else "fallback" if reason else "local"
@@ -585,78 +675,95 @@ def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], 
     detail.update(action=mode, reason=reason, limited=result.limited or detail["limited"])
 
 
-def _request(con, config: Config, item: BriefInput, plan: RequestPlan, provider, budget: BudgetManager,
-             ledger: int, adapter, clock, started: int, detail: dict) -> None:
+def _request(config: Config, plan: RequestPlan, provider, clock, started: int, filtered: Counter[str]) -> CompactAttempt:
     """
-    调用一次外部生成并完成实际用量、快照复核与整理提交。
+    在事务外尝试一次实际模型调用，验证返回内容但不提交业务结果。
 
-    @param con 未持数据库事务的命令写连接。
     @param config 本轮发送使用的已验证配置。
-    @param item 预占时的作用域指纹。
     @param plan 实际发送输入及其来源证明。
-    @param provider 负责 I/O 的供应商。
-    @param budget 与预占相同的计费口径。
-    @param ledger 本轮请求账本 ID。
-    @param adapter 当前来源复核适配器。
+    @param provider 负责单次 I/O 的供应商适配器。
     @param clock UTC 毫秒时钟。
     @param started 请求预占时间。
-    @param detail 原地更新的调用及提交明细。
-    @return 无。
-    @throws sqlite3.Error 整理写事务失败；依然尽可能结算实际调用。
+    @param filtered 供阶段汇总的非失败过滤计数。
+    @return 候选、用量、实际发送状态和结束时点。
     """
+    if not _same_config(config):
+        return CompactAttempt(None, Usage(0, 0), "snapshot_changed", False, max(started, clock()))
     result = reason = None
     try:
         response = provider.generate(plan.packet, config.limits)
     except ProviderError as exc:
-        detail["provider_calls"] = int(exc.sent)
-        usage = exc.usage if exc.sent else Usage(0, 0)
-        reason = exc.code
+        sent, reason = exc.sent, exc.code
+        usage = exc.usage if sent else Usage(0, 0)
     else:
-        detail["provider_calls"] = 1
-        usage = response.usage
+        sent, usage = True, response.usage
         try:
-            result = validate_compact_result(response.payload, plan.packet)
-            if item.pid == 1:
-                body = json.loads(result.brief_json)
-                supported = {}
-                for fact in plan.packet.facts:
-                    for sentence in summary_sentences(fact.text):
-                        supported.setdefault(statement_key(sentence), sentence)
-                returned = [statement_key(s) for s in summary_sentences(body["preferences"])]
-                if not supported or len(returned) != len(supported) or set(returned) != supported.keys():
-                    body["preferences"], clipped = profile_text(supported.values())
-                    result = replace(result, brief_json=canonical_json(body), limited=result.limited or clipped)
+            result = validate_compact_result(response.payload, plan.packet, filtered_reasons=filtered)
         except EmemError as exc:
             reason = exc.code
+    return CompactAttempt(result, usage, reason, sent, max(started, clock()))
 
-    ended_at = max(started, clock())
-    source_changed = bool(detail["provider_calls"] and _unverified(plan, adapter, config, ended_at, set()))
+
+def _commit_request(con, config: Config, item: BriefInput, plan: RequestPlan, model: str, budget: BudgetManager,
+                    ledger: int, attempt: CompactAttempt, adapter, clock, detail: dict) -> None:
+    """
+    复核实际请求的来源，原子提交最终简报、淘汰与账本；写入失败仍尽量保留真实结算。
+
+    @param con 不跨来源 I/O 持写事务的记忆库连接。
+    @param config 发送时使用的已验证配置。
+    @param item 预占时的作用域指纹。
+    @param plan 实际发送的输入及来源证明。
+    @param model 最终实际请求的目标模型。
+    @param budget 与预占相同的计费和选路口径。
+    @param ledger 最终请求的账本主键。
+    @param attempt 候选结果、结束时点及可信用量。
+    @param adapter 当前来源复核适配器。
+    @param clock UTC 毫秒时钟。
+    @param detail 原地更新的业务明细及过滤计数。
+    @return 无。
+    @throws sqlite3.Error 整理写事务失败；依然尽可能结算实际调用。
+    """
+    result, reason = attempt.result, attempt.reason
+    ended_at, usage = attempt.ended_at, attempt.usage
+    filtered = detail["filtered_reasons"]
+    source_changed = bool(attempt.sent and _unverified(plan, adapter, config, ended_at, set()))
     finished_at = max(ended_at, clock())
 
+    settlement_reason = reason
     try:
         with transaction(con):
             current = collect_inputs(con, config, finished_at)
             fresh = current.get(item.pid)
-            changed = (source_changed or not _same_config(config) or fresh is None or fresh.source_hash != item.source_hash)
-            budget.settle_entry(ledger, ended_at, usage, reason or ("snapshot_changed" if changed else None))
+            changed = (reason == "snapshot_changed" or source_changed or not _same_config(config)
+                       or fresh is None or fresh.source_hash != item.source_hash)
+            settlement_reason = reason or ("snapshot_changed" if changed else None)
             if changed:
+                budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason, filtered))
                 detail["reason"] = "snapshot_changed"
                 return
 
             projects = active_projects(current)
             if result is None:
                 result = local_brief(fresh, projects)
+            elif item.pid == 1:
+                fitted = fit_global(result, {p.key: p.name for p in projects})
+                if fitted.brief_json != result.brief_json:
+                    filtered["truncated"] = 1
+                result = fitted
+
+            budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason, filtered))
             if result.retirements:
                 apply_retirements(con, fresh.pid, result.retirements, finished_at)
                 fresh = collect_inputs(con, config, finished_at)[item.pid]
-            if item.pid == 1:
-                result = fit_global(result, {p.key: p.name for p in projects})
             mode = "fallback" if reason else "external"
             limited = plan.limited or result.limited
-            _store(con, fresh, replace(result, limited=limited), mode, finished_at, "rule_only" if reason else provider.name, reason)
+            _store(con, fresh, replace(result, limited=limited), mode, finished_at, "rule_only" if reason else budget.provider, reason)
+            slots = budget.models["compact"]
+            if not reason and slots["fallback"] and model == slots["primary"]:
+                budget.clear_fallback("compact")
     except sqlite3.Error:
         with suppress(sqlite3.Error), transaction(con):
-            budget.settle_entry(ledger, ended_at, usage, reason or "E_STORAGE")
+            budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason or "E_STORAGE", filtered))
         raise
 
     detail.update(action=mode, reason=reason, limited=limited, retired=len(result.retirements))
@@ -690,31 +797,34 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
     @param adapter 实际复核使用的隔离适配器，默认按当前设置创建。
     @param clock 实际执行用的 UTC 毫秒时钟。
     @param progress 可选的同步进度回调，在实际作用域处理完毕后于事务外执行。
-    @return 有界的阶段明细及真实或预演计数。
+    @return 有界的阶段明细、任务级原因及独立的模型输出过滤统计；预演不产生过滤计数。
     @throws EmemError 无法安全读取或写入独立记忆库。
     """
     data = {"scope": "all" if selected is None else "global" if selected == 1 else "project",
             "dry_run": dry_run, "force": force, "selected": 0, "due": 0, "refreshed": 0, "provisional": 0,
             "skipped": 0, "retired": 0, "provider_calls": 0, "fallback": 0, "degraded": False,
-            "reasons": {}, "items": [], "truncated": False}
-    budget, provider = BudgetManager(con, config), make_distiller(config)
-    planned, reasons = {}, Counter()
+            "reasons": {}, "filtered_reasons": {}, "items": [], "truncated": False}
+    budget = BudgetManager(con, config)
+    planned, reasons, filtered = {}, Counter(), Counter()
 
     try:
-        migration_required = False
         if dry_run:
             if not con.in_transaction:
                 con.execute("BEGIN")
             data.update(estimated_provider_calls=0, estimate_is_exact=True, source_revalidated=False, would_retire=None)
-            migration_required = schema_version(con) == 1
-            data["budget"] = budget.summarize(now)
-            if migration_required:
+            v1 = schema_version(con) == 1
+            route = budget.select_model("compact", now)
+            provider = make_distiller(config, model=route.model)
+            data["budget"] = budget.summarize(now, stage="compact")
+            if v1:
                 data["migration_required"] = True
         else:
             recover_interrupted_calls(con, clock())
             with transaction(con):
+                if _same_config(config):
+                    budget.prune_fallbacks()
                 expire_facts(con, now)
-            if provider.name != "rule_only" and adapter is None and external_allowed:
+            if budget.provider != "rule_only" and adapter is None and external_allowed:
                 adapter = SOURCES[config.source["adapter"]](config)
 
         current = collect_inputs(con, config, now)
@@ -754,13 +864,15 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
                 action = "local" if formal else "provisional" if trigger == "changed" else "skip"
                 units = maximum = 0
                 if formal and provider.name != "rule_only":
-                    reason = _provider_config_reason(provider)
+                    reason = _provider_config_reason(provider) if external_allowed else "snapshot_changed"
+                    if reason is None and route.circuit["open"]:
+                        reason = "circuit_open"
                     if reason is None:
                         plan = _build_packet(con, item, projects, provider, config, set())
                         units, maximum = plan.units, plan.packet.max_retirements
                         reason = plan.reason
-                        if reason is None and not migration_required:
-                            reason = budget.compact_replay_blocker(pid, plan.key)
+                        if reason is None and not v1:
+                            reason = budget.compact_replay_blocker(pid, plan.key, model=route.model)
                         if reason is None:
                             reason = budget.preview_reservation(data["budget"], planned, units, config.limits.max_output_tokens)
                         detail["limited"] = plan.limited
@@ -773,34 +885,43 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
                     changed_project |= action != "skip"
                     refreshed_project |= formal
             else:
-                _process(con, config, item, projects, trigger, provider, budget, adapter, clock, external_allowed, detail)
+                _process(con, config, item, projects, trigger, budget, adapter, clock, external_allowed, detail)
                 action = detail["action"]
+                filtered.update(detail.pop("filtered_reasons", ()))
+                data["refreshed"] += int(action in {"local", "external", "fallback"})
+                data["provisional"] += int(action == "provisional")
+                data["fallback"] += int(action == "fallback")
                 if pid != 1 and action in {"local", "fallback", "external", "provisional", "clear"}:
                     refreshed_project |= action in {"local", "fallback", "external"}
                     changed_project = True
                     current = collect_inputs(con, config, clock())
-                data["refreshed"] += int(action in {"local", "external", "fallback"})
-                data["provisional"] += int(action == "provisional")
-                data["fallback"] += int(action == "fallback")
-                if progress is not None and (action != "skip" or trigger in FORMAL):
-                    progress()
 
             if detail["reason"]:
                 reasons[detail["reason"]] += 1
             data["skipped"] += int(action in {"skip", "clear"})
             data["provider_calls"] += detail["provider_calls"]
             data["retired"] += detail["retired"]
+            if not dry_run and progress is not None and (action != "skip" or trigger in FORMAL):
+                progress()
 
         if dry_run:
             data["estimated_provider_calls"] = planned.get("calls", 0)
         data["reasons"] = dict(reasons)
-        data["degraded"] = bool(compact_sync_error(reasons) or "circuit_open" in reasons or budget.circuit_state(now)["open"])
+        data["filtered_reasons"] = dict(filtered)
+        blocked = budget.select_model("compact", now if dry_run else clock()).circuit["open"]
+        data["degraded"] = bool(compact_sync_error(reasons) or "circuit_open" in reasons or blocked)
         return fit_report(data)
-    except sqlite3.Error:
+    except (EmemError, sqlite3.Error) as exc:
+        if isinstance(exc, EmemError) and not data["items"]:
+            raise
+        for detail in data["items"]:
+            filtered.update(detail.pop("filtered_reasons", ()))
         data["provider_calls"] = sum(i["provider_calls"] for i in data["items"])
         data["reasons"] = dict(reasons)
+        data["filtered_reasons"] = dict(filtered)
         data["degraded"] = True
-        raise EmemError("E_STORAGE", compact=fit_report(data)) from None
+        code, details = (exc.code, exc.details) if isinstance(exc, EmemError) else ("E_STORAGE", {})
+        raise EmemError(code, **details, compact=fit_report(data)) from None
     finally:
         if dry_run:
             con.rollback()

@@ -13,9 +13,10 @@ description: 按需查看本机工作记忆的全局与项目简报、最近进�
 
 - 如返回 `never_synced`，**主动告诉用户尚无同步记录**，并用 `status` 确认调度。若 `status.scheduler` 明确显示未装载且没有其他已知调度，**主动告诉用户后台尚未运行**。
 - 如返回 `stale`，**主动告诉用户心跳超时，近期记录可能缺失**；距最近真实进度或整轮完成严格超过两个同步周期才判定超时。`sync.last_progress_at` 不等于最近整轮完成时间 `last_sync_at`。
-- 如返回 `circuit_open`、告警附带熔断标志，或 `status.circuit.open` 为真，**主动告诉用户外部蒸馏已熔断、本地规则仍可用**，必要时附恢复时间。`degraded` 或未知状态说明已知原因或核查受阻，不当作正常。
+- 如返回 `circuit_open`、告警附带熔断标志，或 `status.circuit.open` 为真，**主动告诉用户有阶段因熔断只能留在本地**，必要时附恢复时间。`degraded` 或未知状态说明已知原因或核查受阻，不当作正常。
+- 如返回 `model_fallback` 或 `model_fallbacks` 非空，即使同时有其他告警，也要**持续提醒用户受影响的阶段、失效首选和当前备选，建议更换首选模型**。按告警区分已切换、备选未接替及到期待复探，不把降级当作同步失败或已经恢复。
 
-异常与历史结论一起告知用户，不能只在工具输出中保留。不要为消除告警自行同步、启动服务、切换供应商或重发请求。
+异常与历史结论一起告知用户，不能只在工具输出中保留。不要为消除告警自行改配置、同步、启动服务、切换供应商或重发请求。
 
 ## 先看简报，再按需下钻
 
@@ -24,7 +25,7 @@ description: 按需查看本机工作记忆的全局与项目简报、最近进�
 3. 有明确术语时，`emem --json search QUERY --cwd . -k 3`：按项目、`--kind` 或 `--since` 收窄；可用 `--project KEY` 替代 `--cwd`。显式项目未匹配不自动扩大范围。
 4. 需要前因后果时，用 `emem --json timeline "$FACT_ID"` 读同项目同日邻域；需核验时用 `emem --json show "$FACT_ID"` 读完整正文、版本链和证据定位。只有需要更多信息且 `more_versions` 或 `more_evidence` 为真时才用 `--evidence-page N` 翻页。
 
-全局简报先展示个人长期画像与跨项目偏好，再按最近活动展示主线；`brief` 的 JSON 上限为 32,000 字节。一次性事务和已完成任务超过 21 天会离开简报，底表仍可检索；需要精确 commit、单号或历史事实时，用项目简报、`search` 或 `show`。
+全局简报先展示长期画像和跨项目规范，再按最近业务活动展示主线；全局正文最多 10,000 字节，项目四栏正文最多 20,000 字节，`brief` 的最终 JSON 含换行不超过 40,000 字节。一次性事务和已完成任务超过 21 天会离开简报，底表仍可检索；需要核验精确 commit、单号或历史事实时，用项目简报、`search` 或 `show`。
 
 向用户汇报时用 `project_name`，不把 `p_xxx`、`f_xxx` 当作正文；仅排查或治理时附 ID。`search` / `timeline`、`recent`、`show` 的 JSON（含换行）上界分别为 8,000、12,000、16,000 字节。摘要查询保留完整 ID、项目名、状态、估算 token 数和带时区的毫秒时间；遇 `truncated` 且信息不足时优先收窄条件，或按 ID 用 `show` 查原文。空列表不证明没有历史；以当前用户要求、最新源码和现行权威规则为准，不把失效条目当现行规则。
 
@@ -32,4 +33,5 @@ description: 按需查看本机工作记忆的全局与项目简报、最近进�
 
 - 只在用户明确授权对应操作后，才用 `add` 补录、`correct` 纠偏或 `forget` 遗忘。先明确具体正文、作用域或目标 ID；纠偏生成新版本，遗忘作用于整条版本链，不能当作对来源或备份的物理删除。不要因用户纠正了当前对话就默认允许持久写入。
 - 默认不执行 `init`、真实 `scan/distill/compact`、`render`、`sync`、`add/correct/forget` 或 `install-launchd --apply`，也不改调度、配置或视图。真实 `compact` 持久写入，外部模式还可能调用模型，须经用户明确授权；`--force` 只跳过数量和时间门槛，不绕过隐私、来源与预算检查。默认 `rule_only` 不外发；显式选择外部供应商后，所有合格本机项目都可能参与两阶段处理。读取记忆或预算有余额不构成外发授权。
+- 用户明确授权换模后，Qoder 先运行 `qodercli --list-models` 逐字核对模型名的大小写和全角括号；OpenAI 兼容供应商使用对应端点已确认的模型标识。直接编辑当前运行目录的 `config.toml`（默认 `~/.easy-memory/config.toml`），仅修改用户指定供应商的槽位：`distill_model`、`distill_fallback_model`、`compact_model` 或 `compact_fallback_model`。运行 `emem --json status` 核对 `models`、`model_fallbacks` 与 `health_warning`；新模型实际可用性由下一次获授权的真实任务确认，不为核验自行触发同步。
 - L0 只允许由用户授权后接入主控 AGY。Codex/Qoder 子 Agent 保持洁净室，不挂载 L0，只在需要时按本 Skill 被动查询。不要主动注入 L0、遍历 `views/`、写入全局规则或每轮强制检索。

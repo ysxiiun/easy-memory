@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 GLOBAL_BRIEF_BYTES = 10_000
-PROJECT_BRIEF_BYTES = 3_072
-WORKSTREAM_SUMMARY_BYTES = 800
-BRIEF_RESPONSE_BYTES = 32_000
-GLOBAL_DISPLAY_BYTES = 30_000
-GLOBAL_PROFILE_BYTES = 2_400
+PROJECT_BRIEF_BYTES = 20_000
+WORKSTREAM_SUMMARY_BYTES = 1_200
+BRIEF_RESPONSE_BYTES = 40_000
+GLOBAL_DISPLAY_BYTES = 38_000
+GLOBAL_PROFILE_BYTES = 3_200
 PROJECT_ENTRIES = 10
 
 
@@ -286,7 +286,7 @@ class CompactPacket:
         """
         按作用域区分规范 JSON 正文字节预算。
 
-        @return 全局 10000B 或项目 3072B。
+        @return 全局 10000 字节或项目 20000 字节的规范 JSON 上限。
         """
         return GLOBAL_BRIEF_BYTES if self.scope == "global" else PROJECT_BRIEF_BYTES
 
@@ -408,9 +408,9 @@ class Limits:
 
     max_candidates: int = 12
 
-    max_input_tokens: int = 12000
+    max_input_tokens: int = 48000
 
-    max_output_tokens: int = 2048
+    max_output_tokens: int = 8192
 
     timeout_seconds: int = 60
 

@@ -74,6 +74,22 @@ class Config:
         """
         return Limits(**{name: self.distill[name] for name in Limits.__dataclass_fields__})
 
+    @property
+    def models(self) -> dict[str, dict[str, str]]:
+        """
+        统一解析实际供应商的阶段模型，保留模型标识的大小写及内部字符。
+
+        @return 蒸馏和整理的首选及备选槽位；空备选表示未启用，不跨阶段继承。
+        """
+        settings = self.distill.get(self.distill["provider"], {})
+        distill = settings.get("distill_model", "").strip() or settings.get("model", "").strip()
+        compact = settings.get("compact_model", "").strip() or distill
+        models = {}
+        for stage, primary in (("distill", distill), ("compact", compact)):
+            fallback = settings.get(f"{stage}_fallback_model", "").strip()
+            models[stage] = {"primary": primary, "fallback": fallback if fallback != primary else ""}
+        return models
+
 
 def resolve_home(explicit=None) -> Path:
     """

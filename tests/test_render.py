@@ -100,11 +100,11 @@ class RenderTest(IsolatedTest):
 
         # 让较新的状态恰好占用剩余预算，只有真正待办能完整装下。
         at += 1
-        large_status = "【设备】" + "甲" * 243 + "。"
+        large_status = "【设备】" + "甲" * 376 + "。"
         add_fact(con, cfg, p, Kind.NOTE, large_status, at)
         compact(con, cfg, at, force=True, clock=lambda: at)
         summary = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])["workstreams"][0]["summary"]
-        self.assertLessEqual(len(summary.encode()), 800)
+        self.assertLessEqual(len(summary.encode()), 1200)
         self.assertEqual(summary, f"{large_status}\n【报销】餐费仍需确认；{action}。")
 
     def test_v031_b0_10_global_theme_keeps_independent_open_items_under_budget(self):
@@ -121,7 +121,7 @@ class RenderTest(IsolatedTest):
         cfg, con = self.memory()
         pid = register_project(con, ProjectRef("manual", "parallel-tasks", "合成空间", self.ws.project))
         p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-        long_item = "账单仍需确认，" + "账" * 244 + "。"
+        long_item = "账单仍需确认，" + "账" * 377 + "。"
         for kind, text, at in ((Kind.NOTE, "【体检】年度检查已预约。", AT),
                                (Kind.TASK, "【报销】" + long_item, AT),
                                (Kind.TASK, "【报销】差旅费用仍待补交凭证。", AT + 1),
@@ -141,7 +141,7 @@ class RenderTest(IsolatedTest):
         self.assertIn(long_item, views[pid]["open_items"])
         summary = views[1]["workstreams"][0]["summary"]
         self.assertEqual(summary, "【设备】切换至新系统。\n" + line)
-        self.assertLessEqual(len(summary.encode()), 800)
+        self.assertLessEqual(len(summary.encode()), 1200)
 
     def test_static_l0_bytes_and_mtime_across_projects_and_dates(self):
         """

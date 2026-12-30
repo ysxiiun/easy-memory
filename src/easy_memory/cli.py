@@ -19,7 +19,7 @@ from .budget import BudgetManager
 from .compact import compact, fit_report
 from .config import Config, init_home, load_config, managed_path, project_ignored, resolve_home
 from .database import connect_read, connect_write, transaction
-from .diagnostics import compact_sync_error, distill_sync_error, doctor, health_warning, record_heartbeat, status
+from .diagnostics import compact_sync_error, distill_sync_error, doctor, health_snapshot, record_heartbeat, status
 from .distill import distill
 from .errors import EmemError
 from .facts import add_fact, correct_fact, enabled_projects, forget_fact, register_project
@@ -308,7 +308,7 @@ def sync(con, config: Config, now: int, *, limit: int = 20) -> dict:
     reasons = stages["distill"].get("reasons", {})
     compact_reasons = stages["compact"].get("reasons", {})
     sync_error = failures[0] if failures else distill_sync_error(reasons) or compact_sync_error(compact_reasons)
-    circuit = BudgetManager(con, config).circuit_state(sync_at)["open"]
+    circuit = BudgetManager(con, config).effective_circuit(sync_at)["open"]
     stages["degraded"] = bool(sync_error or circuit or "circuit_open" in reasons or "circuit_open" in compact_reasons)
     try:
         record_heartbeat(config, scan_at=now if "error" not in stages["scan"] else None, sync_at=sync_at,
@@ -351,9 +351,10 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
                 if name == "compact":
                     return compact(con, config, now, selected=selected, dry_run=True, force=args.force)
                 inputs = collect_inputs(con, config, now)
+                health = health_snapshot(con, config, now)
                 return public_brief(inputs.get(selected or 1), active_projects(inputs), config,
-                                    entries=selected is None, warning=health_warning(con, config, now),
-                                    migration_required=schema_version(con) == 1)
+                                    entries=selected is None, warning=health["health_warning"],
+                                    model_fallbacks=health["model_fallbacks"], migration_required=schema_version(con) == 1)
             if name == "projects":
                 return list_projects(con, config, now, since=since, limit=args.limit, include_empty=args.all)
             if name in {"search", "recent"}:
@@ -367,6 +368,7 @@ def dispatch(args: argparse.Namespace, home: Path, now: int) -> dict | bytes:
                 con.execute("BEGIN")
                 return show(con, config, args.public_id, now, evidence_page=args.evidence_page)
             if name == "status":
+                con.execute("BEGIN")
                 return status(con, config, now)
             if name == "doctor":
                 return doctor(con, config, now)

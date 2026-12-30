@@ -199,27 +199,47 @@ class RuleOnlyTest(IsolatedTest):
                 self.assertNotIn("OPS-112", summary)
                 self.assertTrue(any(code in summary for code in ("OPS-111", "OPS-113", "OPS-114", "OPS-115")))
 
-    def test_default_distill_keeps_twelve_candidates_and_full_eight_hundred_byte_rule(self):
+    def test_default_distill_keeps_twelve_candidates_and_full_1200_byte_rule(self):
         """
-        默认本地链路接纳超过旧上限的正文和候选数，但不保存超上限长句。
+        通过真实采集和蒸馏接受完整 1200 字节规则，不把超限句截成可入库前缀。
 
         @return 无。
         """
         cfg, con = self.memory()
-        long_rule = "必须" + "核" * 263 + "\U00020000x"
-        self.assertEqual(len(long_rule.encode()), 800)
-        self.assertEqual(len((long_rule + "x").encode()), 801)
+        long_rule = "必须" + "核" * 396 + "\U00020000xy"
+        self.assertEqual(len(long_rule.encode()), 1200)
         short_rules = [f"第 {i} 项必须登记。" for i in range(12)]
         fixture = self.source()
         fixture.thread("length", text=long_rule)
-        fixture.thread("overlength", text=long_rule + "x")
+        for i, (suffix, size) in enumerate((("x", 1201), ("。", 1203), ("\U00020000", 1204))):
+            self.assertEqual(len((long_rule + suffix).encode()), size)
+            fixture.thread(f"overlength-{i}", text=long_rule + suffix)
         fixture.thread("count", text="".join(short_rules) + "第 13 项必须登记。")
         now = AT + 1_300_000
         scan(con, cfg, now)
-        self.assertEqual(scan(con, cfg, now + 1)["queued"], 3)
+        self.assertEqual(scan(con, cfg, now + 1)["queued"], 5)
         result = distill(con, cfg, now + 2, clock=lambda: now + 2)
         self.assertEqual((result["facts_created"], result["provider_calls"]), (13, 0))
         self.assertCountEqual(self.ws.query("SELECT body FROM facts"), [(long_rule,), *((body,) for body in short_rules)])
+
+    def test_short_acknowledgments_are_noise_but_complete_rules_survive(self):
+        """
+        本地仅排除完整无信息数字和短词，保留有效短句及半角点代码标识。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        source = self.source()
+        noise = "1.\n1。\n3。\n不要。\n不要.\n好的。\n收到！\nOK."
+        good = ["不要部署。", "必须复核。", "决定用 A。", "我偏好中文。", "必须检查 src/core.py。"]
+        source.thread(text=noise + "\n" + "".join(good))
+        now = AT + 1_300_000
+        scan(con, cfg, now)
+        scan(con, cfg, now + 1)
+        result = distill(con, cfg, now + 2, clock=lambda: now + 2)
+        self.assertEqual((result["facts_created"], result["filtered_reasons"]), (5, {}))
+        self.assertCountEqual(self.ws.query("SELECT kind,body FROM facts"),
+                              list(zip(("rule", "rule", "decision", "preference", "rule"), good)))
 
     def test_duplicate_direct_statements_survive_one_run_removal(self):
         """

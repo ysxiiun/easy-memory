@@ -5,8 +5,10 @@
 @author Easy Coding With Qoder
 """
 
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,7 +25,7 @@ from .preprocess import build_packet, classify_sensitivity
 from .scan import prepare_snapshot
 from .sources import SOURCES
 from .util import clip_bytes, now_ms
-from .validation import validate_candidates
+from .validation import filtered_error_code, validate_candidates
 
 JOBS = """
 SELECT j.*,s.thread_id,s.digest AS session_digest,s.state AS session_state,
@@ -78,7 +80,7 @@ def _evidence(con, job):
 
 def _plan(con, config: Config, job, provider):
     """
-    判断本地或外部路线并压缩外发证据，使完整请求符合输入预算。
+    从同一有效证据构造本地完整摘录及外发有界投影，只按实际外发正文计量。
 
     @param con 当前数据库连接。
     @param config 本次任务配置。
@@ -89,20 +91,22 @@ def _plan(con, config: Config, job, provider):
     rows = _evidence(con, job)
     sensitive = any(classify_sensitivity(r[0]) for r in con.execute(
         "SELECT excerpt FROM source_events WHERE session_id=? AND current=1", (job["session_id"],)))
-    packet = build_packet(job["project_key"], rows, config.limits.max_candidates, sensitive=sensitive)
+    limits = config.limits
+    packet = build_packet(job["project_key"], rows, limits.max_candidates, sensitive=sensitive, excerpt_bytes=None)
     if not packet.evidence:
         return packet, packet, 0, "evidence_changed"
     if provider.name == "rule_only":
         return packet, packet, 0, None
     if sensitive:
         return packet, packet, 0, "sensitive_evidence"
-    limits = config.limits
-    size = provider.request_units(packet, limits)
+
+    outgoing = build_packet(job["project_key"], rows, limits.max_candidates)
+    size = provider.request_units(outgoing, limits)
     if size <= limits.max_input_tokens:
-        return packet, packet, size, None
-    direct = tuple(e for e in packet.evidence if e.role == "user")
+        return packet, outgoing, size, None
+    direct = tuple(e for e in outgoing.evidence if e.role == "user")
     for cap in (512, 256, 128, 64, 32):
-        outgoing = replace(packet, evidence=tuple(replace(e, text=clip_bytes(e.text, cap)) for e in direct))
+        outgoing = replace(outgoing, evidence=tuple(replace(e, text=clip_bytes(e.text, cap)) for e in direct))
         size = provider.request_units(outgoing, limits)
         if direct and size <= limits.max_input_tokens:
             return packet, outgoing, size, None
@@ -126,28 +130,16 @@ def _provider_config_reason(provider) -> str | None:
     return None
 
 
-def claim_job(con, budget: BudgetManager, job_id: int, now: int, input_units: int, output_units: int,
-              *, external: bool) -> str | None:
+def claim_job(con, job_id: int) -> bool:
     """
-    在一个短事务内领取任务并且在需要时预占额度。
+    在首次预占的短写事务内领取任务；同任务的备选尝试不再领取。
 
-    @param con 记忆库写连接，外部持有命令锁。
-    @param budget 同一数据库连接的账本。
+    @param con 当前持命令锁且已开启写事务的连接。
     @param job_id 待领取任务。
-    @param now UTC 毫秒。
-    @param input_units 完整调用输入预占量。
-    @param output_units 最大输出预占量。
-    @param external 是否计划调用外部蒸馏器。
-    @return 降级原因或无，调用只能在预占提交后开始。
+    @return 本次是否从 queued 领取成功。
+    @throws sqlite3.Error 无法更新队列状态。
     """
-    with transaction(con):
-        con.execute("UPDATE distill_jobs SET state='running' WHERE id=? AND state='queued'", (job_id,))
-        if external:
-            reason = budget.reserve(job_id, now, input_units, output_units)
-            if reason == "interrupted_request":
-                budget.mark_unknown(job_id, now, "E_PROVIDER_INTERRUPTED")
-            return reason
-    return None
+    return con.execute("UPDATE distill_jobs SET state='running' WHERE id=? AND state='queued'", (job_id,)).rowcount == 1
 
 
 def commit_result(con, job, candidates, origin: str, now: int, reason: str | None) -> int:
@@ -221,22 +213,24 @@ def _obsolete_job(con, job, now: int, reason: str, *, observe: bool) -> None:
         con.execute("UPDATE sessions SET state='watch',stable=0 WHERE id=?", (job["session_id"],))
 
 
-def execute_job(con, config: Config, job, adapter, provider, budget: BudgetManager, clock: Callable[[], int],
-                stats: Counter, reasons: Counter) -> bool:
+def execute_job(con, config: Config, job, adapter, external_allowed: bool, budget: BudgetManager, clock: Callable[[], int],
+                stats: Counter, reasons: Counter, filtered_reasons: Counter[str]) -> bool:
     """
-    复核当前来源、项目授权与版本，最多向一个外部供应商发送一次。
+    领取并复核任务，至多尝试一次首选和一次备选，按实际调用独立结算。
 
     @param con 记忆库写连接；不会跨来源或供应商 I/O 保持写事务。
     @param config 当前任务开始时的有效配置。
     @param job 待领取任务。
     @param adapter 可注入的只读测试适配器，缺省按实时配置绑定。
-    @param provider 本任务可使用的蒸馏器。
+    @param external_allowed 本批当前是否仍有外发资格。
     @param budget 同库预算账本，沿用实际预占的计费口径。
     @param clock 任务复核、预占和完成时分别取 UTC 毫秒。
     @param stats 完成、降级及调用计数。
-    @param reasons 结构化原因计数。
+    @param reasons 整任务降级原因计数。
+    @param filtered_reasons 阶段累计的模型输出过滤计数。
     @return 本批授权是否仍可用于后续任务；一旦漂移，本批不可恢复外发。
     @throws EmemError 外发前的活动来源无法安全读取，任务留待下一次。
+    @throws sqlite3.Error 事实写入失败，已发送请求尽可能单独结算。
     """
     registered = _same_project(con, job)
     enabled = registered and project_eligible(config, job)
@@ -250,79 +244,111 @@ def execute_job(con, config: Config, job, adapter, provider, budget: BudgetManag
         reasons[reason] += 1
         return registered
 
-    packet, outgoing, size, reason = _plan(con, config, job, provider)
-    if provider.name != "rule_only" and not reason:
-        reason = _provider_config_reason(provider)
     limits = config.limits
-    started_at = clock()
-    external = provider.name != "rule_only" and reason is None
-    revoked = external and (not _same_project(con, job) or _current_config(config) != config)
-    reason = "snapshot_changed" if revoked else reason
-    blocker = claim_job(con, budget, job["id"], started_at, size, limits.max_output_tokens, external=external and not revoked)
-    reason = reason or blocker
+    route = budget.select_model("distill", clock()) if external_allowed else None
+    slots = budget.models["distill"]
+    targets = (route.model,) if route else ("",)
+    if route and route.model == slots["primary"] and slots["fallback"]:
+        targets += (slots["fallback"],)
+    ledger = request_ended_at = usage = None
+    live_config = verified_source = None
+    checked_source = revoked = False
+    filtered, candidates = Counter(), ()
 
-    request_ended_at = usage = None
-    candidates = ()
-    sent = False
-    if external and not reason:
-        # 预占提交后才可发送，并在真正进入适配器前复核可变授权。
+    for attempt, model in enumerate(targets):
+        provider = make_distiller(config, model=model) if route else RuleOnlyDistiller()
+        packet, outgoing, size, reason = _plan(con, config, job, provider)
+        if route and reason is None:
+            reason = _provider_config_reason(provider)
+            if not attempt and route.circuit["open"] and reason is None:
+                reason = "circuit_open"
+        started_at = clock()
+        with transaction(con):
+            if not attempt and not claim_job(con, job["id"]):
+                return True
+            if route and reason is None:
+                revoked = not _same_project(con, job) or _current_config(config) != config
+                if revoked:
+                    reason = "snapshot_changed"
+                else:
+                    ledger, reason = budget.reserve(job["id"], started_at, size, limits.max_output_tokens, model=model)
+                    if ledger is not None and not attempt:
+                        budget.record_preempted("distill", route)
+        if ledger is None:
+            break
+
+        sent = False
         revoked = not _same_project(con, job) or _current_config(config) != config
         if revoked:
-            usage = Usage(0, 0)
-            reason = "snapshot_changed"
+            usage, reason = Usage(0, 0), "snapshot_changed"
         else:
             try:
                 result = provider.generate(outgoing, limits)
             except ProviderError as exc:
-                sent = exc.sent
-                reason = exc.code
+                sent, reason = exc.sent, exc.code
                 usage = exc.usage if sent else Usage(0, 0)
             else:
-                sent = True
-                usage = result.usage
+                sent, usage = True, result.usage
                 try:
-                    candidates = validate_candidates(result.payload, outgoing)
+                    candidates = validate_candidates(result.payload, outgoing, filtered_reasons=filtered)
                 except EmemError as exc:
                     reason = exc.code
         request_ended_at = max(started_at, clock())
         stats["provider_calls"] += int(sent)
+        retry = attempt == 0 and len(targets) == 2 and reason is not None and reason.startswith("E_PROVIDER_")
+        if retry:
+            budget.settle_for_fallback("distill", ledger, request_ended_at, usage, reason)
+            ledger = None
 
-    live_config = _current_config(config) if sent else None
-    verified_source = None
-    if live_config is not None:
-        try:
-            stable, _ = _stable_thread(live_config, project, job, adapter, clock)
-            if stable:
-                verified_source = live_config.source
-        except EmemError:
-            # 来源读不到也不能使用旧证据降级；已发请求仍须结算。
-            pass
+        if sent or retry:
+            checked_source = True
+            live_config, verified_source = _current_config(config), None
+            if live_config is not None:
+                with suppress(EmemError):
+                    stable, _ = _stable_thread(live_config, project, job, adapter, clock)
+                    if stable:
+                        verified_source = live_config.source
+        if not retry or live_config != config or verified_source is None or not _same_project(con, job):
+            break
 
-    finished = max(started_at if request_ended_at is None else request_ended_at, clock())
-    with transaction(con):
-        current = _current_config(config)
-        registered = _same_project(con, job)
-        changed = revoked or current != config or not registered or (sent and live_config != config)
-        stale_source = sent and (current is None or current.source != verified_source)
-        if stale_source:
-            reason = "snapshot_changed"
-        if request_ended_at is not None:
-            budget.settle(job["id"], request_ended_at, usage, reason or ("snapshot_changed" if changed else None))
+    filtered_reasons.update(filtered)
+    finished = max(started_at, request_ended_at or started_at, clock())
+    created = 0
+    settlement_reason = reason
+    try:
+        with transaction(con):
+            current = _current_config(config)
+            registered = _same_project(con, job)
+            changed = revoked or current != config or not registered or (checked_source and live_config != config)
+            stale_source = checked_source and (current is None or current.source != verified_source)
+            settlement_reason = reason or ("snapshot_changed" if changed or stale_source else None)
+            if ledger is not None:
+                budget.settle_entry(ledger, request_ended_at, usage, filtered_error_code(settlement_reason, filtered))
 
-        if stale_source:
-            _obsolete_job(con, job, finished, reason, observe=registered)
-        else:
-            if changed:
-                reason, candidates = "snapshot_changed", ()
-            origin = provider.name if request_ended_at is not None and not reason else "rule_only"
-            # 排除名单变化不改变已复核证据，但仍需按最新名单检查当前项目。
-            if (origin == "rule_only" and registered and current is not None
-                    and {**current.source, "ignore_projects": config.source["ignore_projects"]} == config.source
-                    and (not changed or project_eligible(current, job))):
-                response = RuleOnlyDistiller().generate(packet, current.limits)
-                candidates = validate_candidates(response.payload, packet, external=False)
-            stats["facts_created"] += commit_result(con, job, candidates, origin, finished, reason)
+            if stale_source:
+                reason = "snapshot_changed"
+                _obsolete_job(con, job, finished, reason, observe=registered)
+            else:
+                if changed:
+                    reason, candidates = "snapshot_changed", ()
+                origin = provider.name if ledger is not None and not reason else "rule_only"
+                # 排除名单变化不改变已复核证据，但仍需按最新名单检查当前项目。
+                if (origin == "rule_only" and registered and current is not None
+                        and {**current.source, "ignore_projects": config.source["ignore_projects"]} == config.source
+                        and (not changed or project_eligible(current, job))):
+                    response = RuleOnlyDistiller().generate(packet, current.limits)
+                    candidates = validate_candidates(response.payload, packet, external=False)
+                created = commit_result(con, job, candidates, origin, finished, reason)
+                if origin != "rule_only" and slots["fallback"] and model == slots["primary"]:
+                    budget.clear_fallback("distill")
+    except sqlite3.Error:
+        if ledger is not None:
+            with suppress(sqlite3.Error), transaction(con):
+                budget.settle_entry(ledger, request_ended_at, usage,
+                                    filtered_error_code(settlement_reason or "E_STORAGE", filtered))
+        raise
 
+    stats["facts_created"] += created
     stats["obsolete" if stale_source else "fallback" if reason else "done"] += 1
     if reason:
         reasons[reason] += 1
@@ -342,22 +368,23 @@ def distill(con, config: Config, now: int, *, limit: int = 20, dry_run: bool = F
     @param adapter 用于隔离复核的来源边界，缺省使用配置来源。
     @param clock 实际执行阶段的 UTC 毫秒时钟。
     @param progress 可选的同步进度回调，在每个任务完成后于事务外执行。
-    @return 选中、完成、降级、过期及供应商调用计数等。
-    @throws EmemError 活动数据源暂不可用，details 给出已完成阶段。
+    @return 完成、降级、调用计数和独立的模型过滤统计；预演不会产生过滤计数。
+    @throws EmemError 来源或存储不可用，details 给出已完成阶段。
     """
     budget = BudgetManager(con, config)
-    provider = make_distiller(config)
     stats = Counter(dict.fromkeys(("selected", "done", "fallback", "obsolete", "facts_created", "provider_calls"), 0))
-    reasons = Counter()
+    reasons, filtered_reasons = Counter(), Counter()
     if dry_run:
         # 普通读事务固定队列和账本；不用会获得写锁的 BEGIN IMMEDIATE。
         con.execute("BEGIN")
         try:
             jobs = con.execute(JOBS.replace("j.state='queued'", "j.state IN ('queued','running')"), (limit,)).fetchall()
             stats["selected"] = len(jobs)
+            route = budget.select_model("distill", now)
+            provider = make_distiller(config, model=route.model)
             snapshot = budget.summarize(now)
             planned = {}
-            static_reason = _provider_config_reason(provider)
+            static_reason = _provider_config_reason(provider) or ("circuit_open" if route.circuit["open"] else None)
             max_output = config.limits.max_output_tokens
             for job in jobs:
                 if not project_eligible(config, job):
@@ -365,31 +392,34 @@ def distill(con, config: Config, now: int, *, limit: int = 20, dry_run: bool = F
                     continue
                 _, _, size, reason = _plan(con, config, job, provider)
                 if provider.name != "rule_only" and not reason:
-                    reason = static_reason or budget.replay_blocker(job["id"]) or budget.preview_reservation(
+                    reason = static_reason or budget.replay_blocker(job["id"], model=route.model) or budget.preview_reservation(
                         snapshot, planned, size, max_output)
                 if reason:
                     reasons[reason] += 1
-            return {**stats, "reasons": dict(reasons), "dry_run": True,
+            return {**stats, "reasons": dict(reasons), "filtered_reasons": {}, "dry_run": True,
                     "estimated_provider_calls": planned.get("calls", 0), "budget": snapshot}
         finally:
             con.rollback()
-    recover_interrupted_calls(con, clock())
-    jobs = con.execute(JOBS, (limit,)).fetchall()
-    stats["selected"] = len(jobs)
-    allow_external = provider.name != "rule_only"
-    local = RuleOnlyDistiller()
+    allow_external = budget.provider != "rule_only"
     try:
+        recover_interrupted_calls(con, clock())
+        with transaction(con):
+            if _current_config(config) == config:
+                budget.prune_fallbacks()
+        jobs = con.execute(JOBS, (limit,)).fetchall()
+        stats["selected"] = len(jobs)
         for job in jobs:
             current = _current_config(config)
             if current is None:
                 reasons["snapshot_changed"] += 1
                 break
             allow_external = allow_external and current == config
-            selected = provider if allow_external else local
-            unchanged = execute_job(con, current, job, adapter, selected, budget, clock, stats, reasons)
+            unchanged = execute_job(con, current, job, adapter, allow_external, budget, clock, stats, reasons, filtered_reasons)
             allow_external = allow_external and unchanged
             if progress is not None:
                 progress()
-    except EmemError as exc:
-        raise EmemError(exc.code, **exc.details, distill={**stats, "reasons": dict(reasons)}) from None
-    return {**stats, "reasons": dict(reasons), "dry_run": False}
+    except (EmemError, sqlite3.Error) as exc:
+        code, details = (exc.code, exc.details) if isinstance(exc, EmemError) else ("E_STORAGE", {})
+        raise EmemError(code, **details, distill={**stats, "reasons": dict(reasons),
+                                                 "filtered_reasons": dict(filtered_reasons)}) from None
+    return {**stats, "reasons": dict(reasons), "filtered_reasons": dict(filtered_reasons), "dry_run": False}

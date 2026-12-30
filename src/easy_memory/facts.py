@@ -152,10 +152,10 @@ def expire_facts(con, now: int) -> int:
     return len(ids)
 
 
-def _consumed_user_keys(con, project: int, checksum: str, kind: Kind, text: str, events) -> tuple[set[str], bool]:
+def _consumed_user_keys(con, project: int, checksum: str, kind: Kind, text: str, events, *,
+                        external_preference: bool = False) -> tuple[set[str], bool]:
     """
-    匹配受治理的同摘要版本及不同摘要的同类复合事实，阻止旧证据脱离原生命周期。
-    同摘要的活动事实不消费证据，保留正常合并路径。
+    保留同摘要和历史复合事实的独立确认；外部偏好另识别人工纠偏形成的旧证据键。
 
     @param con 当前写事务。
     @param project 事实原作用域。
@@ -163,7 +163,8 @@ def _consumed_user_keys(con, project: int, checksum: str, kind: Kind, text: str,
     @param kind 已验证的事实种类。
     @param text 当前事实正文。
     @param events 本轮有效证据行。
-    @return 已消费的稳定消息键，以及是否因匹配受治理版本或复合证据而需要独立确认。
+    @param external_preference 是否在写入外部偏好，撤证重评不使用新增限制。
+    @return 已消费的稳定消息键，以及本轮是否要求独立确认。
     """
     rows = con.execute("""
         SELECT DISTINCT e.event_key FROM facts f LEFT JOIN fact_evidence x ON x.fact_id=f.id
@@ -190,27 +191,36 @@ def _consumed_user_keys(con, project: int, checksum: str, kind: Kind, text: str,
                 or (kind == Kind.PREFERENCE and preference_supported(text, body))
             ):
                 consumed.add(key)
+
+    keys -= consumed
+    if external_preference and keys:
+        consumed.update(row[0] for row in con.execute("""
+            SELECT DISTINCT e.event_key FROM source_events e
+            JOIN fact_evidence x ON x.event_id=e.id JOIN facts old ON old.id=x.fact_id
+            JOIN facts replacement ON replacement.supersedes_id=old.id
+            WHERE e.role='user' AND e.event_key IN (SELECT value FROM json_each(?)) AND old.project_id=?
+              AND old.kind='preference' AND old.status='superseded'
+              AND replacement.project_id=old.project_id AND replacement.origin='manual'
+            """, (canonical_json(sorted(keys)), project)))
     return consumed, bool(rows or consumed)
 
 
-def _preference_evidence(text: str, events, consumed: set[str], *, reconfirming: bool):
+def _preference_evidence(events, consumed: set[str], *, clean_only: bool):
     """
-    从当前有效证据中选取真人完整自述；重新确认要求未用过且清洁的消息。
+    从已引用或已绑定的有效证据中选取真人关联，不重新逐字审稿。
 
-    @param text 已验证的偏好正文。
     @param events 未撤销也未遗忘的证据行。
-    @param consumed 不得再次用作独立确认的稳定消息键。
-    @param reconfirming 是否要求整条消息无敏感内容。
-    @return 直接支持该偏好的证据行迭代器。
+    @param consumed 不可再次用作独立确认的稳定消息键。
+    @param clean_only 是否要求整条消息无敏感内容。
+    @return 符合绑定或撤证重评条件的证据行迭代器。
     """
     return (event for event in events if event["role"] == "user" and event["event_key"] not in consumed
-            and (not reconfirming or not classify_sensitivity(event["excerpt"]))
-            and preference_supported(text, event["excerpt"]))
+            and (not clean_only or not classify_sensitivity(event["excerpt"])))
 
 
 def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     """
-    失去一条证据后仅让不再有直接支持的自动事实退出默认召回。
+    撤证后以已绑定的有效真人关联重评自动事实，不按事实来源重新推断关联语义。
 
     @param con 当前写事务。
     @param event_id 失效或清空的证据 ID。
@@ -236,7 +246,7 @@ def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
             proofs = remaining.fetchall()
             consumed, history = _consumed_user_keys(con, fact["project_id"], fact["digest"],
                                                     Kind.PREFERENCE, fact["body"], proofs)
-            supported = next(_preference_evidence(fact["body"], proofs, consumed, reconfirming=history), None)
+            supported = next(_preference_evidence(proofs, consumed, clean_only=history), None)
         else:
             supported = remaining.fetchone()
         if supported is not None:
@@ -525,9 +535,11 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
         if len(evidence) != len(fact.evidence):
             continue
 
-        consumed, history = _consumed_user_keys(con, project, checksum, fact.kind, fact.text, evidence)
+        external_preference = fact.kind == Kind.PREFERENCE and origin != "rule_only"
+        consumed, history = _consumed_user_keys(con, project, checksum, fact.kind, fact.text, evidence,
+                                                external_preference=external_preference)
         if fact.kind == Kind.PREFERENCE:
-            evidence = list(_preference_evidence(fact.text, evidence, consumed, reconfirming=history))
+            evidence = list(_preference_evidence(evidence, consumed, clean_only=history or external_preference))
         elif history:
             evidence = [e for e in evidence if e["event_key"] not in consumed]
         user_times = [e["occurred_at"] for e in evidence if e["role"] == "user"]

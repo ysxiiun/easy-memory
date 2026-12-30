@@ -65,7 +65,7 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual(headers["Authorization"], "Bearer " + secret)
             self.assertEqual(headers["Content-Type"], "application/json")
             self.assertEqual((body["model"], body["stream"], body["max_completion_tokens"], body["temperature"]),
-                             ("fixture-model", False, 2048, 0.2))
+                             ("fixture-model", False, 8192, 0.2))
             self.assertNotIn("tools", body)
             self.assertNotIn(secret, json.dumps(body))
             self.assertEqual(json.loads(body["messages"][1]["content"])["evidence"][0]["id"], "e1")
@@ -91,7 +91,7 @@ class OpenAICompatibleTest(IsolatedTest):
                 cases = [(401, b"", "E_PROVIDER_AUTH"), (429, b"", "E_PROVIDER_RATE_LIMIT"),
                          (503, b"", "E_PROVIDER_HTTP"), (307, b"", "E_PROVIDER_REDIRECT"),
                          (200, b"not json", "E_PROVIDER_RESPONSE"),
-                         (200, b'{"choices":[{"message":{"content":" "}}]}', "E_PROVIDER_RESPONSE"),
+                         (200, b'{"choices":[{"message":{"content":null}}]}', "E_PROVIDER_RESPONSE"),
                          (200, b"x" * 400, "E_PROVIDER_OUTPUT_LIMIT")]
                 for status, body, reason in cases:
                     server.status, server.body = status, body
@@ -104,6 +104,32 @@ class OpenAICompatibleTest(IsolatedTest):
                 with self.assertRaises(ProviderError) as timed:
                     api.generate(packet, cfg.limits)
                 self.assertEqual(timed.exception.code, "E_PROVIDER_TIMEOUT")
+
+    def test_chat_completion_checks_transport_in_both_stages_and_preserves_reported_usage(self):
+        """
+        拒答、工具调用、非助手角色和非法终止不能伪装为合法围栏候选。
+
+        @return 无。
+        """
+        from easy_memory.models import CompactPacket
+
+        with HTTPStub() as server:
+            cfg, _ = self.memory(distill={"openai_compatible": self.settings(server, api_key_env="")})
+            api = OpenAICompatibleDistiller(cfg.distill["openai_compatible"])
+            for packet in (EvidencePacket("p_fixture", ()), CompactPacket("p_fixture")):
+                for field, value in (("role", "user"), ("tool_calls", [{"type": "function"}]),
+                                     ("function_call", {"name": "fixture"}), ("refusal", "fixture"), ("finish_reason", "length")):
+                    with self.subTest(packet=type(packet).__name__, field=field):
+                        response = json.loads(SUCCESS)
+                        choice = response["choices"][0]
+                        choice["message"]["content"] = '```json\n{"facts":[]}\n```'
+                        (choice if field == "finish_reason" else choice["message"])[field] = value
+                        server.body = json.dumps(response).encode()
+                        with self.assertRaises(ProviderError) as refused:
+                            api.generate(packet, cfg.limits)
+                        self.assertEqual(refused.exception.code, "E_PROVIDER_RESPONSE")
+                        self.assertEqual((refused.exception.usage.input_tokens, refused.exception.usage.output_tokens), (42, 7))
+            self.assertEqual(len(server.requests), 10)
 
     def test_eligible_new_project_and_extra_body_admission(self):
         """
@@ -133,9 +159,9 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual(self.ws.query("SELECT state,compact_project_id FROM usage_ledger"), [("settled", None)])
             self.assertEqual(w.call("doctor")[0]["provider"]["external_scope"], "all_eligible_local")
 
-    def test_sync_expected_fallbacks_keep_health_and_audit_reasons(self):
+    def test_sync_distinguishes_empty_filtered_and_failed_results_without_degrading_health(self):
         """
-        敏感证据与单次非法候选不报警，仍保留真实降级原因与计费记录。
+        真实 HTTP 合法空结果和全过滤均完成；根错误回退，统计与熔断、健康分开。
 
         @return 无。
         """
@@ -144,35 +170,42 @@ class OpenAICompatibleTest(IsolatedTest):
         source = self.source()
         at = time.time_ns() // 1_000_000 - 1_500_000
         secret = secrets.token_hex(17)
-        cases = (("sensitive_evidence", f"发布必须校验敏感记录。\napi_key={secret}", 0),
-                 ("E_CANDIDATE_INVALID", "发布必须校验原始记录。", 1))
+        cases = ((f"发布必须校验敏感记录。\napi_key={secret}", None, "sensitive_evidence", None, 1),
+                 ("发布必须校验原始记录。", '{"facts":[{"kind":"rule","text":"无依据","evidence_ids":["e99"]}]}',
+                  None, "invalid_evidence", 0),
+                 ("发布必须校验空返回。", '```JSON\r\n{"facts":[]}\r\n```', None, None, 0),
+                 ("发布必须校验错误结构。", '{}', "E_CANDIDATE_INVALID", "schema_invalid", 1),
+                 ("发布必须校验错误文档。", '  ', "E_CANDIDATE_INVALID", "json_invalid", 1))
         with HTTPStub() as server:
-            response = json.loads(SUCCESS)
-            response["choices"][0]["message"]["content"] = '{"facts":[{"kind":"rule","text":"无依据","evidence_ids":["e99"]}]}'
-            server.body = json.dumps(response).encode()
-            expected_reasons = {}
-            for i, (reason, text, calls) in enumerate(cases):
-                with self.subTest(reason=reason):
+            w.configure(distill={"provider": "openai_compatible", "openai_compatible": self.settings(server, api_key_env="")})
+            for i, (text, content, reason, cause, created) in enumerate(cases):
+                with self.subTest(reason=reason, cause=cause):
                     source.thread(f"protected-{i}", text=text, at=at + i)
-                    w.configure(distill={"provider": "openai_compatible",
-                                         "openai_compatible": self.settings(server, api_key_env="")})
+                    response = json.loads(SUCCESS)
+                    response["choices"][0]["message"]["content"] = content
+                    server.body = json.dumps(response).encode()
                     w.call("scan")
                     sync = w.call("sync")[0]
                     self.assertFalse(sync["degraded"])
-                    self.assertEqual(sync["distill"]["reasons"], {reason: 1})
-                    self.assertEqual((sync["distill"]["facts_created"], sync["distill"]["provider_calls"]), (1, calls))
-                    self.assertEqual(len(server.requests), calls)
-                    expected_reasons[reason] = 1
+                    result = sync["distill"]
+                    self.assertEqual(result["reasons"], {reason: 1} if reason else {})
+                    self.assertEqual(result["filtered_reasons"], {cause: 1} if cause else {})
+                    self.assertEqual(sync["compact"]["filtered_reasons"], {})
+                    self.assertEqual((result["done"], result["fallback"], result["facts_created"], result["provider_calls"]),
+                                     (int(not reason), int(bool(reason)), created, int(content is not None)))
+                    self.assertEqual(len(server.requests), i)
                     status = w.call("status")[0]
-                    self.assertEqual((status["degraded"], status["sync"]["state"], status["sync"]["error"]),
-                                     (False, "healthy", None))
-                    self.assertEqual(status["fallback_reasons"], expected_reasons)
+                    self.assertEqual((status["degraded"], status["sync"]["state"], status["circuit"]["failures"]),
+                                     (False, "healthy", 0))
                     for args in (("search", "发布"), ("projects",), ("recent",)):
-                        result, raw = w.call(*args)
-                        self.assertTrue(result["items"])
-                        self.assertNotIn("health_warning", result)
+                        reply, raw = w.call(*args)
+                        self.assertTrue(reply["items"])
+                        self.assertNotIn("health_warning", reply)
                         self.assertNotIn(secret.encode(), raw)
-        self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger"), [("settled", "E_CANDIDATE_INVALID")])
+        self.assertEqual(w.query("SELECT state,used_in,used_out,error_code FROM usage_ledger ORDER BY id"), [
+            ("settled", 42, 7, "FILTERED:invalid_evidence=1"), ("settled", 42, 7, None),
+            ("settled", 42, 7, "E_CANDIDATE_INVALID:schema_invalid"), ("settled", 42, 7, "E_CANDIDATE_INVALID:json_invalid"),
+        ])
 
     def test_sync_settles_truncated_responses_and_continues_through_render(self):
         """
@@ -206,43 +239,85 @@ class OpenAICompatibleTest(IsolatedTest):
         self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger ORDER BY id"), [("unknown", "E_PROVIDER_RESPONSE")] * 2)
         self.assertEqual(w.query("SELECT state FROM distill_jobs ORDER BY id"), [("fallback",)] * 2)
 
-    def test_forged_special_path_rejects_entire_provider_batch(self):
+    def test_provider_accepts_uncited_references_and_redacts_private_paths(self):
         """
-        包含一个伪造路径的 HTTP 响应不落库；确认用量仍结算，只保留本地规则。
+        真实 HTTP 混合批次允许新文件名、清洗三类个人路径，单条错误不回退本地。
 
         @return 无。
         """
         with HTTPStub() as server:
-            paths = ("src／[id].tsx", "src/core.py(bak).txt", "`src/core.py copy.py`", "`src/core.py,old`",
-                     "src/core.py,old", "src/core.py:old", '"src/core.py".bak', "'src/core.py'.tmp", "`src/core.py`.bak")
+            paths = (("src／[id].tsx", "src/[id].tsx"), ("src/core.py(bak).txt", "src/core.py(bak).txt"),
+                     ("`src/core.py copy.py`", "`src/core.py copy.py`"), ("src/core.py:old", "src/core.py:old"),
+                     ("/Users" + "/fixture/a.py", "~/a.py"), ("/home" + "/fixture/b.py", "~/b.py"),
+                     ("C:\\Users" + r"\fixture\c.py", r"~\c.py"))
             cfg, con = self.memory(distill={
                 "provider": "openai_compatible",
                 "openai_compatible": self.settings(server, api_key_env=""),
             })
             source = self.source()
-            bodies = [f"方案 {i} 必须修改 src/core.py。" for i in range(len(paths))]
-            for i, (body, forged) in enumerate(zip(bodies, paths)):
-                with self.subTest(path=forged):
+            expected = []
+            for i, (raw_path, clean_path) in enumerate(paths):
+                with self.subTest(path=raw_path):
                     now = AT + 1_300_000 + i * 10
-                    source.thread(f"forged-{i}", text=body)
+                    source.thread(f"paths-{i}", text=f"方案 {i} 必须修改 src/core.py。")
                     scan(con, cfg, now)
                     self.assertEqual(scan(con, cfg, now + 1)["queued"], 1)
+                    rule = f"第 {i} 项须更新 src/core.py"
+                    secret = secrets.token_hex(14)
                     response = json.loads(SUCCESS)
                     response["choices"][0]["message"]["content"] = json.dumps({"facts": [
-                        {"kind": "rule", "text": "必须更新 src/core.py", "evidence_ids": ["e1"]},
-                        {"kind": "rule", "text": "必须核对 src/core.py 与 " + forged, "evidence_ids": ["e1"]},
+                        {"kind": "rule", "text": f"api_key={secret}", "evidence_ids": ["e99"]},
+                        {"kind": "rule", "text": rule, "evidence_ids": ["e1"]},
+                        {"kind": "rule", "text": f"api_key={secret}", "evidence_ids": ["e1"]},
+                        {"kind": "rule", "text": "必须核对 " + raw_path, "evidence_ids": ["e1"]},
                     ]})
                     server.body = json.dumps(response).encode()
                     result = distill(con, cfg, now + 2, clock=lambda: now + 2)
                     self.assertEqual(len(server.requests), i + 1)
-                    self.assertEqual((result["fallback"], result["reasons"]), (1, {"E_CANDIDATE_INVALID": 1}))
-        self.assertEqual(self.ws.query("SELECT body,origin FROM facts ORDER BY body"),
-                         [(body, "rule_only") for body in bodies])
+                    self.assertEqual((result["done"], result["fallback"], result["facts_created"], result["reasons"]), (1, 0, 2, {}))
+                    self.assertEqual(result["filtered_reasons"], {"invalid_evidence": 1, "sensitive_output": 1})
+                    expected += [(rule, "openai_compatible"), ("必须核对 " + clean_path, "openai_compatible")]
+        self.assertCountEqual(self.ws.query("SELECT body,origin FROM facts"), expected)
         self.assertEqual(self.ws.query("SELECT state,used_in,used_out,error_code FROM usage_ledger"),
-                         [("settled", 42, 7, "E_CANDIDATE_INVALID")] * len(paths))
+                         [("settled", 42, 7, "FILTERED:invalid_evidence=1,sensitive_output=1")] * len(paths))
         status = self.ws.call("status")[0]
-        self.assertEqual(status["fallback_reasons"], {"E_CANDIDATE_INVALID": len(paths)})
+        self.assertEqual(status["fallback_reasons"], {})
         self.assertEqual(status["circuit"], {"open": False, "failures": 0, "until": None})
+
+    def test_stage_one_storage_failure_rolls_back_candidates_and_settles_actual_usage(self):
+        """
+        事实入库中途失败时批次整体回滚，账本保留实际用量和真实存储原因。
+
+        @return 无。
+        """
+        from tests.test_compact import completion
+
+        with HTTPStub() as server:
+            cfg, con = self.memory(distill={"provider": "openai_compatible",
+                                           "openai_compatible": self.settings(server, api_key_env="")})
+            self.source().thread(text="必须检查本轮边界。")
+            now = AT + 1_300_000
+            scan(con, cfg, now)
+            scan(con, cfg, now + 1)
+            con.execute("""
+                CREATE TEMP TRIGGER fail_second_fact BEFORE INSERT ON facts
+                WHEN NEW.body='第二条规则。' BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                """)
+            server.body = completion({"facts": [
+                {"kind": "rule", "text": "第一条规则。", "evidence_ids": ["e1"]},
+                {"kind": "rule", "text": "无关联。", "evidence_ids": ["e99"]},
+                {"kind": "rule", "text": "第二条规则。", "evidence_ids": ["e1"]},
+            ]})
+            with self.assertRaises(EmemError) as failure:
+                distill(con, cfg, now + 2, clock=lambda: now + 2)
+            self.assertEqual(failure.exception.code, "E_STORAGE")
+            report = failure.exception.details["distill"]
+            self.assertEqual((report["facts_created"], report["provider_calls"], report["filtered_reasons"]),
+                             (0, 1, {"invalid_evidence": 1}))
+            self.assertEqual(len(server.requests), 1)
+        self.assertEqual(self.ws.query("SELECT body FROM facts"), [])
+        self.assertEqual(self.ws.query("SELECT state,reserved_out,used_in,used_out,error_code FROM usage_ledger"),
+                         [("settled", 8192, 42, 7, "E_STORAGE")])
 
     def test_provider_accepts_supported_paths_with_chinese_punctuation_and_quotes(self):
         """
@@ -291,7 +366,7 @@ class OpenAICompatibleTest(IsolatedTest):
                                            "openai_compatible": self.settings(server, api_key_env="")})
             fixture = self.source()
             thread = "large-clean-packet"
-            texts = [f"结算模块第 {i} 项决定采用 `src/core.py`，" + "核对使用边界。" * 40 for i in range(10)]
+            texts = [f"结算模块第 {i} 项决定采用 `src/core.py`，" + '核对 "边界" 与配置。' * 80 for i in range(11)]
             noise = "\n```\n" + "fixture-code-line\n" * 150 + "```\n"
             noise += "2026-01-01 00:00:00 INFO fixture-log-line\n" * 160
             run = fixture.thread(thread, text=texts[0] + noise)
@@ -312,17 +387,20 @@ class OpenAICompatibleTest(IsolatedTest):
             self.assertEqual((result["provider_calls"], result["facts_created"], result["reasons"]), (1, 12, {}))
             request, = [entry[3] for entry in server.requests]
             packet = json.loads(request["messages"][1]["content"])
-            self.assertEqual((packet["max_candidates"], request["max_tokens"]), (12, 2048))
-            self.assertCountEqual([e["text"] for e in packet["evidence"] if e["role"] == "user"], texts)
+            self.assertEqual((packet["max_candidates"], request["max_tokens"]), (12, 8192))
+            excerpts = [e["text"] for e in packet["evidence"] if e["role"] == "user"]
+            self.assertEqual(len(excerpts), len(texts))
+            self.assertTrue(all(1021 <= len(text.encode()) <= 1024 for text in excerpts))
+            self.assertTrue(all(any(original.startswith(excerpt) for original in texts) for excerpt in excerpts))
             prompt = request["messages"][0]["content"]
-            for wording in ("800 UTF-8 字节", "中文", "路径字面量", "严格 JSON", "当前证据包的编号"):
+            for wording in ("1200 UTF-8 字节", "中文", "可核实路径", "严格 JSON", "当前证据包的编号"):
                 self.assertIn(wording, prompt)
             self.assertNotIn("fixture-code-line", request["messages"][1]["content"])
             self.assertNotIn("fixture-log-line", request["messages"][1]["content"])
             reserved, = self.ws.query("SELECT reserved_in,reserved_out FROM usage_ledger")
-            self.assertGreater(reserved[0], 6000)
-            self.assertLessEqual(reserved[0], 12000)
-            self.assertEqual(reserved[1], 2048)
+            self.assertEqual(reserved, (int(server.requests[0][2]["Content-Length"]), 8192))
+            self.assertGreater(reserved[0], 12000)
+            self.assertLessEqual(reserved[0], 48000)
             self.assertCountEqual(self.ws.query("SELECT body FROM facts"), [(text,) for text in candidates])
 
     def test_symlink_path_exclusions_reach_preview_execution_search_and_views(self):

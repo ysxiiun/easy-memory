@@ -42,16 +42,22 @@ def _task_status_suffix(sentence: str, task: str) -> bool:
 
 def extract_explicit_statements(text: str):
     """
-    识别独立声明，仅把分号后紧邻的非独立状态保留在原任务正文内。
+    提取明确声明并排除独立的数字和短确认词；不以半角句点拆分代码标识。
 
     @param text 已清洁的真人证据。
-    @return 按原文次序产生类型与完整声明。
+    @return 按原文次序产生类型与完整声明，保留标点及任务状态补充。
     """
     preferences = set(preference_statements(text))
     confirmed = set(evidence_sentences(text))
     selected = []
     for match in EVIDENCE_CLAUSE.finditer(text):
         sentence = match[0].strip()
+        token = sentence.strip(" \t\r\n。.!！?？,，;；:：").casefold()
+        if not token or token.isdecimal() or token in {
+            "好", "好的", "是", "是的", "嗯", "收到", "确认", "可以", "不要", "必须", "禁止", "不得", "务必", "ok",
+        }:
+            continue
+
         kind = None
         if sentence in preferences:
             kind = Kind.PREFERENCE

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from easy_memory.budget import BudgetManager
 from easy_memory.database import connect_read, transaction
+from easy_memory.diagnostics import check_provider, record_heartbeat, status
 from easy_memory.distill import distill
 from easy_memory.distillers.base import ProviderError, ProviderResponse
 from easy_memory.models import Usage
@@ -59,48 +60,52 @@ class BudgetTest(IsolatedTest):
         with transaction(con):
             first = job(con, 1)
             second = job(con, 2)
-            self.assertEqual(ledger.reserve(first, midnight - 1, 11, 5), "budget_exhausted")
-            self.assertIsNone(ledger.reserve(first, midnight - 1, 10, 5))
+            self.assertEqual(ledger.reserve(first, midnight - 1, 11, 5, model=""), (None, "budget_exhausted"))
+            entry, reason = ledger.reserve(first, midnight - 1, 10, 5, model="")
+            self.assertIsNotNone(entry)
+            self.assertIsNone(reason)
             self.assertEqual(ledger.summarize(midnight - 1)["day"]["remaining"]["input_tokens"], 0)
             self.assertEqual(ledger.summarize(midnight - 1)["day"]["reserved_calls"], 1)
-            ledger.settle(first, midnight, None)
-            self.assertEqual(ledger.reserve(first, midnight, 1, 1), "interrupted_request")
-            self.assertEqual(ledger.reserve(second, midnight, 1, 1), "budget_exhausted")
+            ledger.settle_entry(entry, midnight, None)
+            self.assertEqual(ledger.reserve(first, midnight, 1, 1, model=""), (None, "interrupted_request"))
+            self.assertEqual(ledger.reserve(second, midnight, 1, 1, model=""), (None, "budget_exhausted"))
             summary = ledger.summarize(midnight)
             self.assertEqual(summary["day"]["calls"], 0)
             self.assertEqual(summary["month"]["unknown_calls"], 1)
             self.assertEqual(summary["month"]["input_tokens"], 10)
-            self.assertIsNone(ledger.reserve(second, midnight + 86_400_000, 1, 1))
+            self.assertIsNotNone(ledger.reserve(second, midnight + 86_400_000, 1, 1, model="")[0])
         self.assertEqual(ledger.summarize(midnight + 86_400_000)["month"]["calls"], 1)
 
     def test_three_stable_failures_cooldown_and_model_isolation(self):
         """
-        三次失败后熔断六小时，重连仍遵守时间边界，成功后清零连续失败。
+        三次失败后熔断一小时，重连仍遵守时间边界，成功后清零连续失败。
 
         @return 无。
         """
-        cfg, con = self.memory(distill={"provider": "openai_compatible", "openai_compatible": {"model": "fixture-a"}})
+        cfg, con = self.memory(distill={"provider": "openai_compatible"})
         ledger = BudgetManager(con, cfg)
+        model = "fixture-a"
         ended = AT + 3000
         with transaction(con):
             for i, error in enumerate(("E_PROVIDER_TRANSPORT", "E_PROVIDER_RESPONSE", "E_PROVIDER_TIMEOUT")):
                 work = job(con, i)
-                self.assertIsNone(ledger.reserve(work, AT + i * 1000, 30, 8))
-                ledger.settle(work, AT + (i + 1) * 1000, None, error)
-                self.assertEqual(ledger.circuit_state(AT + (i + 1) * 1000)["failures"], i + 1)
+                entry, reason = ledger.reserve(work, AT + i * 1000, 30, 8, model=model)
+                self.assertIsNone(reason)
+                ledger.settle_entry(entry, AT + (i + 1) * 1000, None, error)
+                self.assertEqual(ledger.circuit_state(AT + (i + 1) * 1000, model=model)["failures"], i + 1)
             fourth = job(con, 4)
-            self.assertEqual(ledger.reserve(fourth, ended, 30, 8), "circuit_open")
-        until = ended + 6 * 3600 * 1000
+            self.assertEqual(ledger.reserve(fourth, ended, 30, 8, model=model), (None, "circuit_open"))
+        until = ended + 3_600_000
         with closing(connect_read(cfg.db)) as read:
             again = BudgetManager(read, cfg)
-            self.assertTrue(again.circuit_state(until - 1)["open"])
-            self.assertFalse(again.circuit_state(until)["open"])
-        other = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible": {"model": "fixture-b"}})
-        self.assertFalse(BudgetManager(con, other).circuit_state(ended)["open"])
+            self.assertTrue(again.circuit_state(until - 1, model=model)["open"])
+            self.assertFalse(again.circuit_state(until, model=model)["open"])
+        self.assertFalse(ledger.circuit_state(ended, model="fixture-b")["open"])
         with transaction(con):
-            self.assertIsNone(ledger.reserve(fourth, until, 30, 8))
-            ledger.settle(fourth, until + 1, Usage(30, 8))
-        self.assertEqual(ledger.circuit_state(until + 1), {"open": False, "failures": 0, "until": None})
+            entry, reason = ledger.reserve(fourth, until, 30, 8, model=model)
+            self.assertIsNone(reason)
+            ledger.settle_entry(entry, until + 1, Usage(30, 8))
+        self.assertEqual(ledger.circuit_state(until + 1, model=model), {"open": False, "failures": 0, "until": None})
         self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(4,)])
 
     def test_candidate_rejections_reset_provider_failure_streak(self):
@@ -117,10 +122,11 @@ class BudgetTest(IsolatedTest):
             for i, (error, usage, failures) in enumerate(calls):
                 at = AT + i * 1000
                 work = job(con, i)
-                self.assertIsNone(ledger.reserve(work, at, 30, 8))
-                ledger.settle(work, at + 1, usage, error)
-                self.assertEqual(ledger.circuit_state(at + 1), {"open": False, "failures": failures, "until": None})
-        self.assertIsNone(ledger.eligibility(AT + 5000, 30, 8))
+                entry, reason = ledger.reserve(work, at, 30, 8, model="")
+                self.assertIsNone(reason)
+                ledger.settle_entry(entry, at + 1, usage, error)
+                self.assertEqual(ledger.circuit_state(at + 1, model=""), {"open": False, "failures": failures, "until": None})
+        self.assertIsNone(ledger.eligibility(AT + 5000, 30, 8, model=""))
         self.assertEqual(self.ws.query("SELECT state,error_code FROM usage_ledger ORDER BY id"), [
             ("unknown", "E_PROVIDER_TRANSPORT"), ("unknown", "E_PROVIDER_TIMEOUT"),
             *(("settled", "E_CANDIDATE_INVALID"),) * 3,
@@ -144,8 +150,9 @@ class BudgetTest(IsolatedTest):
             for i, usage in enumerate((Usage(1352, 100), Usage(800, 298), Usage(500, 100))):
                 started = AT + 2 * i
                 work = job(con, i)
-                self.assertIsNone(ledger.reserve(work, started, 818, 192))
-                ledger.settle(work, started + 1, usage)
+                entry, reason = ledger.reserve(work, started, 818, 192, model="")
+                self.assertIsNone(reason)
+                ledger.settle_entry(entry, started + 1, usage)
         self.assertEqual(self.ws.query("SELECT state,used_in,used_out,used_micro,error_code FROM usage_ledger ORDER BY id"),
                          [("settled", 1352, 100, 1552, None), ("settled", 800, 298, 1396, None),
                           ("settled", 500, 100, 700, None)])
@@ -164,14 +171,16 @@ class BudgetTest(IsolatedTest):
         @return 无。
         """
         cfg, con = self.memory(distill={"provider": "qoder_cli"}, budget={"daily_cost_micro_cny": 1})
-        self.assertEqual(BudgetManager(con, cfg).eligibility(AT, 1, 1), "E_BUDGET_PRICE_MISSING")
+        self.assertEqual(BudgetManager(con, cfg).eligibility(AT, 1, 1, model=""), "E_BUDGET_PRICE_MISSING")
         cfg = self.ws.configure(distill={"provider": "qoder_cli"}, budget={"daily_cost_micro_cny": 1,
                                 "input_micro_cny_per_million_tokens": 500000,
                                 "output_micro_cny_per_million_tokens": 100000})
         ledger = BudgetManager(con, cfg)
         with transaction(con):
-            self.assertEqual(ledger.reserve(job(con, 1), AT, 2, 1), "budget_exhausted")
-            self.assertIsNone(ledger.reserve(job(con, 2), AT, 1, 1))
+            self.assertEqual(ledger.reserve(job(con, 1), AT, 2, 1, model=""), (None, "budget_exhausted"))
+            entry, reason = ledger.reserve(job(con, 2), AT, 1, 1, model="")
+            self.assertIsNotNone(entry)
+            self.assertIsNone(reason)
         self.assertEqual(ledger.summarize(AT)["day"]["reserved_micro_cny"], 1)
 
     def test_crash_after_actual_send_never_retries_exact_job(self):
@@ -291,14 +300,14 @@ class BudgetTest(IsolatedTest):
         @return 无。
         """
         start = AT + 1_500_000
-        cfg, con = self.queue_clock_jobs(start, 3, daily_input_tokens=6000, monthly_output_tokens=2200)
-        response = ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(6010, 2210))
+        cfg, con = self.queue_clock_jobs(start, 3, daily_input_tokens=6000, monthly_output_tokens=8300)
+        response = ProviderResponse({"facts": []}, "openai_compatible", "fixture", Usage(6010, 8310))
         with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate",
                    return_value=response) as calls:
             first = distill(con, cfg, start, limit=1, clock=lambda: start)
             self.assertEqual((first["provider_calls"], first["done"], first["reasons"]), (1, 1, {}))
             caps = (("daily", "day", "input_tokens", 6000, 6010),
-                    ("monthly", "month", "output_tokens", 2200, 2210))
+                    ("monthly", "month", "output_tokens", 8300, 8310))
             for prefix, period, metric, cap, used in caps:
                 with self.subTest(period=period):
                     limited = self.ws.configure(distill=cfg.distill, budget={f"{prefix}_{metric}": cap})
@@ -322,6 +331,7 @@ class BudgetTest(IsolatedTest):
             base = {"model": "fixture", "base_url": server.base}
             cases = (("openai_compatible", base, 1, "budget_exhausted", 1),
                      ("openai_compatible", {**base, "model": ""}, 0, "E_PROVIDER_CONFIG", 2),
+                     ("openai_compatible", {**base, "model": "", "distill_model": "首选（A）"}, 1, "budget_exhausted", 1),
                      ("openai_compatible", {**base, "base_url": server.base + "?fixture=1"}, 0, "E_PROVIDER_CONFIG", 2),
                      ("openai_compatible", {**base, "api_key_env": "EMEM_FIXTURE_MISSING"}, 0, "E_PROVIDER_KEY_MISSING", 2),
                      ("qoder_cli", {"executable": str(w.root / "missing-executable")}, 0, "E_PROVIDER_EXECUTABLE", 2))
@@ -337,6 +347,175 @@ class BudgetTest(IsolatedTest):
                     self.assertEqual(preview["budget"]["day"]["remaining"]["calls"], 1)
                     self.assertEqual(w.snapshot(), before)
             self.assertEqual(server.requests, [])
+
+    def test_runtime_fallback_cools_down_across_batches_and_reprobes_at_boundary(self):
+        """
+        用真实 HTTP 核验当次换模、批内沿用、毫秒边界、首选再失败顺延以及恢复清除。
+
+        @return 无。
+        """
+        w = self.ws
+        started = AT + 1_500_000
+        _, con = self.queue_clock_jobs(started, 5)
+        primary, fallback = "Test（A）", "Test-Fallback（b）"
+        with HTTPStub() as server:
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "distill_model": primary, "distill_fallback_model": fallback}})
+            self.assertTrue(check_provider(cfg)["available"])
+            success = server.body
+            failure = ["response"]
+
+            def respond(payload):
+                """
+                根据实际目标选择响应，首选可在不同轮次产生独立故障。
+
+                @param payload loopback 服务收到的完整请求。
+                @return 实际发送到适配器的 HTTP 正文。
+                """
+                server.status = 503 if payload["model"] == primary and failure[0] == "http" else 200
+                return b"{}" if payload["model"] == primary and failure[0] else success
+
+            server.respond = respond
+            first = distill(con, cfg, started, limit=2, clock=lambda: started)
+            self.assertEqual((first["done"], first["fallback"], first["provider_calls"], first["reasons"]), (2, 0, 3, {}))
+            attempts = w.query("SELECT job_id,model,state,error_code FROM usage_ledger ORDER BY id")
+            self.assertEqual(attempts[0][0], attempts[1][0])
+            self.assertEqual([row[1:] for row in attempts], [(primary, "unknown", "E_PROVIDER_RESPONSE"),
+                             (fallback, "settled", None), (fallback, "settled", None)])
+
+            cutoff = started + 3_600_000
+            record_heartbeat(cfg, sync_at=started)
+            healthy = status(con, cfg, started)
+            self.assertEqual((healthy["sync"]["state"], healthy["degraded"], healthy["health_warning"]["code"]),
+                             ("healthy", False, "model_fallback"))
+            self.assertEqual(healthy["model_fallbacks"], [{"stage": "distill", "provider": "openai_compatible",
+                             "primary_model": primary, "fallback_model": fallback, "error_code": "E_PROVIDER_RESPONSE",
+                             "failed_at": started, "retry_after": cutoff}])
+            self.assertIn(f"已切换至备选 {fallback}", healthy["health_warning"]["message"])
+            before = w.snapshot()
+            with closing(connect_read(cfg.db)) as read:
+                preview = distill(read, cfg, cutoff - 1, dry_run=True, limit=1)
+            self.assertEqual((preview["estimated_provider_calls"], preview["provider_calls"]), (1, 0))
+            self.assertEqual(w.snapshot(), before)
+            self.assertEqual(len(server.requests), 3)
+            self.assertEqual(distill(con, cfg, cutoff - 1, limit=1, clock=lambda: cutoff - 1)["done"], 1)
+            self.assertEqual(w.query("SELECT retry_after FROM model_fallbacks"), [(cutoff,)])
+
+            failure[0] = "http"
+            at_boundary = distill(con, cfg, cutoff, limit=1, clock=lambda: cutoff)
+            self.assertEqual((at_boundary["done"], at_boundary["fallback"], at_boundary["provider_calls"]), (1, 0, 2))
+            resumed_at = cutoff + 3_600_000
+            self.assertEqual(w.query("SELECT error_code,failed_at,retry_after FROM model_fallbacks"),
+                             [("E_PROVIDER_HTTP", cutoff, resumed_at)])
+            failure[0] = ""
+            self.assertIn("待复探", status(con, cfg, resumed_at)["health_warning"]["message"])
+            resumed = distill(con, cfg, resumed_at, clock=lambda: resumed_at)
+            self.assertEqual((resumed["done"], resumed["provider_calls"]), (1, 1))
+            self.assertEqual(w.query("SELECT * FROM model_fallbacks"), [])
+            self.assertEqual([entry[3]["model"] for entry in server.requests],
+                             [primary, fallback, fallback, fallback, primary, fallback, primary])
+            self.assertEqual(w.query("SELECT reserved_in,reserved_out FROM usage_ledger ORDER BY id"),
+                             [(int(entry[2]["Content-Length"]), 8192) for entry in server.requests])
+
+    def test_invalid_candidates_filtering_and_budget_limit_do_not_switch_models(self):
+        """
+        候选解析失败、逐条过滤和首选额度不足都不会额外尝试备选或建立冷却状态。
+
+        @return 无。
+        """
+        at = AT + 1_500_000
+        _, con = self.queue_clock_jobs(at, 3)
+        with HTTPStub() as server:
+            cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "distill_model": "A", "distill_fallback_model": "B"}}, budget={"daily_calls": 2})
+            def respond(payload):
+                """
+                依次返回无效文档及证据编号无效的单条候选。
+
+                @param payload 实际收到的脱敏请求。
+                @return 含可信用量的合成 HTTP 信封。
+                """
+                self.assertEqual(payload["model"], "A")
+                content = "{" if len(server.requests) == 1 else json.dumps({"facts": [
+                    {"kind": "rule", "text": "发布前检查", "evidence_ids": ["e-not-sent"]}]})
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                                   "usage": {"prompt_tokens": 23, "completion_tokens": 7}}).encode()
+
+            server.respond = respond
+            report = distill(con, cfg, at, clock=lambda: at)
+            self.assertEqual((report["provider_calls"], report["done"], report["fallback"]), (2, 1, 2))
+            self.assertEqual(report["reasons"], {"E_CANDIDATE_INVALID": 1, "budget_exhausted": 1})
+            self.assertEqual(report["filtered_reasons"], {"json_invalid": 1, "invalid_evidence": 1})
+            self.assertEqual(self.ws.query("SELECT model,state,used_in FROM usage_ledger ORDER BY id"),
+                             [("A", "settled", 23), ("A", "settled", 23)])
+            self.assertEqual(self.ws.query("SELECT * FROM model_fallbacks"), [])
+
+    def test_unknown_remains_fully_reserved_and_blocks_unaffordable_fallback(self):
+        """
+        首选已发送但超时，其全额预占耗尽额度；备选没有调用或账本，保留实际本地结果。
+
+        @return 无。
+        """
+        at = AT + 1_500_000
+        _, con = self.queue_clock_jobs(at, 1)
+        cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+            "base_url": "http://127.0.0.1:1/v1", "distill_model": "A", "distill_fallback_model": "B"}},
+            budget={"daily_output_tokens": 8192})
+        with patch("easy_memory.distillers.openai_compatible.OpenAICompatibleDistiller.generate",
+                   side_effect=ProviderError("E_PROVIDER_TIMEOUT")) as call:
+            report = distill(con, cfg, at, clock=lambda: at)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual((report["fallback"], report["provider_calls"], report["reasons"]), (1, 1, {"budget_exhausted": 1}))
+        self.assertEqual(self.ws.query("SELECT model,state,reserved_out,used_out,error_code FROM usage_ledger"),
+                         [("A", "unknown", 8192, None, "E_PROVIDER_TIMEOUT")])
+        summary = BudgetManager(con, cfg).summarize(at)
+        for period in (summary["day"], summary["month"]):
+            self.assertEqual((period["calls"], period["unknown_calls"], period["output_tokens"]), (1, 1, 8192))
+        self.assertEqual(self.ws.query("SELECT origin FROM facts"), [("rule_only",)])
+
+    def test_reserved_and_unknown_replay_rules_scope_by_state_and_target(self):
+        """
+        活跃预占跨模型与供应商互斥；同目标未知阻断重叠证据，备选结算后不阻断新任务。
+
+        @return 无。
+        """
+        from dataclasses import replace
+
+        cfg, con = self.memory(distill={"provider": "openai_compatible"})
+        ledger = BudgetManager(con, cfg)
+        other = BudgetManager(con, replace(cfg, distill={**cfg.distill, "provider": "qoder_cli"}))
+        key = "a" * 64
+        with transaction(con):
+            first, overlap = job(con, 1), job(con, 2)
+            evidence = con.execute("""
+                INSERT INTO source_events(session_id,event_key,revision,role,occurred_at,source_updated,content_hash,current)
+                VALUES(900,'overlap',1,'user',?,?,'fixture',1) RETURNING id
+                """, (AT, AT)).fetchone()[0]
+            con.executemany("INSERT INTO job_events VALUES(?,1,?)", ((first, evidence), (overlap, evidence)))
+            a, why = ledger.reserve(first, AT, 20, 5, model="A")
+            self.assertIsNone(why)
+            c, why = ledger.reserve_compact(1, key, AT, 30, 8, model="A")
+            self.assertIsNone(why)
+            for manager, model in ((ledger, "A"), (ledger, "B"), (other, "A")):
+                self.assertEqual(manager.replay_blocker(first, model=model), "interrupted_request")
+                self.assertEqual(manager.replay_blocker(overlap, model=model), "evidence_already_reserved")
+                self.assertEqual(manager.compact_replay_blocker(1, key, model=model), "interrupted_request")
+            self.assertEqual(self.ws.query("SELECT state FROM usage_ledger"), [])
+            for entry in (a, c):
+                ledger.settle_entry(entry, AT + 1, None, "E_PROVIDER_TIMEOUT")
+            self.assertEqual(ledger.replay_blocker(first, model="A"), "interrupted_request")
+            self.assertEqual(ledger.replay_blocker(overlap, model="A"), "evidence_already_reserved")
+            self.assertEqual(ledger.compact_replay_blocker(1, key, model="A"), "interrupted_request")
+            self.assertIsNone(other.replay_blocker(overlap, model="A"))
+            self.assertIsNone(other.compact_replay_blocker(1, key, model="A"))
+            b, why = ledger.reserve(first, AT + 2, 10, 1, model="B")
+            self.assertIsNone(why)
+            ledger.settle_entry(b, AT + 3, Usage(10, 1))
+            self.assertEqual(ledger.replay_blocker(first, model="B"), "interrupted_request")
+            self.assertIsNotNone(ledger.reserve(overlap, AT + 4, 11, 1, model="B")[0])
+            self.assertIsNotNone(ledger.reserve_compact(1, key, AT + 4, 15, 1, model="B")[0])
+        self.assertEqual(self.ws.query("SELECT model,state FROM usage_ledger ORDER BY id"),
+                         [("A", "unknown"), ("A", "unknown"), ("B", "settled"), ("B", "reserved"), ("B", "reserved")])
 
     def test_preview_accumulates_each_day_and_month_metric_after_settlement(self):
         """
@@ -454,6 +633,6 @@ class BudgetTest(IsolatedTest):
                          [(start, start + 2000, "unknown"), (start + 2000, start + 3000, "unknown"),
                           (start + 3000, start + 3500, "unknown")])
         budget = BudgetManager(con, cfg)
-        cutoff = start + 3500 + 6 * 3600 * 1000
-        self.assertTrue(budget.circuit_state(cutoff - 1)["open"])
-        self.assertFalse(budget.circuit_state(cutoff)["open"])
+        cutoff = start + 3500 + 3_600_000
+        self.assertTrue(budget.circuit_state(cutoff - 1, model="fixture")["open"])
+        self.assertFalse(budget.circuit_state(cutoff, model="fixture")["open"])

@@ -9,7 +9,7 @@ import sqlite3
 
 from .errors import EmemError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MIGRATIONS = {1: """
 CREATE TABLE schema_migrations(
  version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
@@ -210,6 +210,43 @@ CREATE UNIQUE INDEX compact_unresolved ON usage_ledger(compact_project_id,compac
  WHERE compact_project_id IS NOT NULL AND state IN ('reserved','unknown');
 UPDATE view_state SET revision=revision+1 WHERE id=1;
 INSERT INTO schema_migrations VALUES(2,CAST(strftime('%s','now') AS INTEGER)*1000);
+""", 3: """
+CREATE TABLE usage_ledger_v3(
+ id INTEGER PRIMARY KEY, job_id INTEGER REFERENCES distill_jobs(id),
+ compact_project_id INTEGER REFERENCES projects(id), compact_key TEXT,
+ provider TEXT NOT NULL, model TEXT NOT NULL,
+ started_at INTEGER NOT NULL, ended_at INTEGER,
+ state TEXT NOT NULL CHECK(state IN ('reserved','settled','unknown')),
+ reserved_in INTEGER NOT NULL, reserved_out INTEGER NOT NULL,
+ reserved_micro INTEGER NOT NULL,
+ used_in INTEGER, used_out INTEGER, used_micro INTEGER, error_code TEXT,
+ CHECK((job_id IS NOT NULL AND compact_project_id IS NULL AND compact_key IS NULL)
+    OR (job_id IS NULL AND compact_project_id IS NOT NULL
+        AND compact_key IS NOT NULL AND length(compact_key)=64)),
+ CHECK(min(reserved_in,reserved_out,reserved_micro)>=0),
+ CHECK(state<>'settled' OR
+       (used_in IS NOT NULL AND used_out IS NOT NULL AND used_micro IS NOT NULL
+        AND min(used_in,used_out,used_micro)>=0)));
+INSERT INTO usage_ledger_v3(
+ id,job_id,compact_project_id,compact_key,provider,model,started_at,ended_at,state,
+ reserved_in,reserved_out,reserved_micro,used_in,used_out,used_micro,error_code)
+SELECT id,job_id,compact_project_id,compact_key,provider,model,started_at,ended_at,state,
+ reserved_in,reserved_out,reserved_micro,used_in,used_out,used_micro,error_code FROM usage_ledger;
+DROP TABLE usage_ledger;
+ALTER TABLE usage_ledger_v3 RENAME TO usage_ledger;
+CREATE INDEX by_period ON usage_ledger(started_at);
+CREATE INDEX by_model ON usage_ledger(provider,model,id DESC);
+CREATE UNIQUE INDEX distill_target ON usage_ledger(job_id,provider,model)
+ WHERE job_id IS NOT NULL;
+CREATE UNIQUE INDEX compact_unresolved ON usage_ledger(compact_project_id,compact_key,provider,model)
+ WHERE compact_project_id IS NOT NULL AND state IN ('reserved','unknown');
+
+CREATE TABLE model_fallbacks(
+ stage TEXT PRIMARY KEY CHECK(stage IN ('distill','compact')),
+ provider TEXT NOT NULL, primary_model TEXT NOT NULL, fallback_model TEXT NOT NULL,
+ error_code TEXT NOT NULL, failed_at INTEGER NOT NULL, retry_after INTEGER NOT NULL);
+
+INSERT INTO schema_migrations VALUES(3,CAST(strftime('%s','now') AS INTEGER)*1000);
 """}
 
 

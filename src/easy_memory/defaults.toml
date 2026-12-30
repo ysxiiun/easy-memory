@@ -18,14 +18,18 @@ batch_size = 64
 provider = "rule_only"
 max_evidence = 12
 max_candidates = 12
-max_input_tokens = 12000
-max_output_tokens = 2048
+max_input_tokens = 48000
+max_output_tokens = 8192
 timeout_seconds = 60
 max_response_bytes = 262144
 
 [distill.qoder_cli]
 executable = "qodercli"
 model = ""
+distill_model = ""
+distill_fallback_model = ""
+compact_model = ""
+compact_fallback_model = ""
 setting_sources = []
 system_prompt = ""
 
@@ -33,6 +37,10 @@ system_prompt = ""
 base_url = ""
 api_key_env = ""
 model = ""
+distill_model = ""
+distill_fallback_model = ""
+compact_model = ""
+compact_fallback_model = ""
 extra_body = {}
 output_limit_field = "max_tokens"
 
@@ -48,7 +56,7 @@ monthly_cost_micro_cny = 0
 input_micro_cny_per_million_tokens = 0
 output_micro_cny_per_million_tokens = 0
 failure_threshold = 3
-cooldown_seconds = 21600
+cooldown_seconds = 3600
 
 [render]
 project_items_per_section = 8

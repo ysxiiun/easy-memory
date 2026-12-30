@@ -8,8 +8,8 @@
 from easy_memory.database import transaction
 from easy_memory.distill import distill
 from easy_memory.errors import EmemError
-from easy_memory.facts import add_fact, correct_fact, expire_facts, forget_fact, insert_candidates, revoke_evidence
-from easy_memory.models import CandidateFact, Evidence, Kind
+from easy_memory.facts import add_fact, apply_retirements, correct_fact, expire_facts, forget_fact, insert_candidates, revoke_evidence
+from easy_memory.models import CandidateFact, Evidence, EvidencePacket, Kind, Retirement
 from easy_memory.scan import scan
 from easy_memory.search import show
 from tests.support import AT, IsolatedTest
@@ -289,7 +289,11 @@ class FactsTest(IsolatedTest):
             """), [("same-digest:user",), ("same-digest:reply",), ("fresh-task",)])
 
     def test_v031_b3_01_mixed_proofs_require_clean_independent_confirmation(self):
-        """活动复合偏好已消费旧键，混合证据只保留清洁且直接支持的新真人确认。"""
+        """
+        活动复合偏好已消费旧键；本地重新确认只保留清洁且直接支持的新真人证据。
+
+        @return 无。
+        """
         from easy_memory.facts import _fact_digest, _insert
         from easy_memory.models import EvidencePacket
         from easy_memory.validation import validate_candidates
@@ -315,7 +319,7 @@ class FactsTest(IsolatedTest):
             for key, created in (("fresh-redacted", 0), ("fresh-clean", 1)):
                 fresh = proofs[key]
                 confirmed = validate_candidates({"facts": [{"kind": "preference", "text": text,
-                                                            "evidence_ids": [old.id, fresh.id]}]}, packet)
+                                                            "evidence_ids": [old.id, fresh.id]}]}, packet, external=False)
                 self.assertEqual(confirmed[0].evidence, (old, fresh))
                 self.assertEqual(insert_candidates(con, project, job, confirmed, "rule_only", at + 3), created)
         self.assertEqual(self.ws.query("""
@@ -357,9 +361,9 @@ class FactsTest(IsolatedTest):
         result = json.loads(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
         self.assertCountEqual(result["preferences"].splitlines(), (personal, positive, former))
 
-    def test_v031_b0_04_preference_replay_and_unrelated_proofs_never_keep_it_active(self):
+    def test_external_preference_binds_only_cited_users_and_review_needs_fresh_confirmation(self):
         """
-        用真实供应商路径绑定、重新确认和撤销偏好，核验存量误绑也不维持活动状态。
+        用真实 HTTP 绑定引用的真人证据；待审证据不能回灌，最后有效关联撤回后退出召回。
 
         @return 无。
         """
@@ -374,22 +378,23 @@ class FactsTest(IsolatedTest):
         local, con = self.memory()
         source = self.source()
         text = "我偏好中文回复。"
-        run = source.thread("old-review", text=text)
-        source.message("unrelated-ticket", "old-review", run, AT - 1, "请核对票据。")
+        run = source.thread("old-review", text="工作交流通常以中文为主。")
+        source.message("second-proof", "old-review", run, AT - 1, "长期用中文沟通更顺畅。")
+        source.message("unrelated-ticket", "old-review", run, AT, "请核对票据。")
         at = AT + 1_400_000
         scan(con, local, at)
         scan(con, local, at + 1)
         with HTTPStub() as server:
             def respond(payload):
                 """
-                同时引用直接证据和无关真人证据，检查只绑定直接支持。
+                同时引用两条真人消息和助手答复，不授权另一条真人消息。
 
                 @param payload 外部蒸馏请求。
-                @return 合成候选与已知用量。
+                @return 转述偏好及可确认用量。
                 """
                 pack = json.loads(payload["messages"][1]["content"])
-                ids = [e["id"] for e in pack["evidence"] if e["role"] == "user"]
-                self.assertEqual(len(ids), 2)
+                ids = [e["id"] for e in pack["evidence"] if e["text"] != "请核对票据。"]
+                self.assertEqual(len(ids), 3)
                 return completion({"facts": [{"kind": "preference", "text": text, "evidence_ids": ids}]})
 
             server.respond = respond
@@ -402,16 +407,23 @@ class FactsTest(IsolatedTest):
             SELECT f.status,e.message_id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
             JOIN source_events e ON e.id=x.event_id ORDER BY f.id,e.id
             """
-        self.assertEqual(w.query(proof_query), [("active", "old-review:user")])
+        old_proofs = [("active", "old-review:user"), ("active", "second-proof")]
+        self.assertEqual(w.query(proof_query), old_proofs)
         with transaction(con):
+            first_proof = con.execute("SELECT id FROM source_events WHERE message_id='old-review:user'").fetchone()[0]
+            revoke_evidence(con, first_proof, at + 2)
+            self.assertEqual(w.query(proof_query), old_proofs)
+            self.assertEqual(con.execute("SELECT status FROM facts").fetchone()[0], "active")
             con.execute("UPDATE facts SET status='review' WHERE id=?", old)
             unindex_fact(con, old[0])
+        confirmed_rows = [("review", "old-review:user"), ("review", "second-proof"),
+                          ("active", "new-confirmation:user")]
         cfg = w.configure()
         source.thread("new-confirmation", at=AT + 100, text=text)
         scan(con, cfg, at + 3)
         scan(con, cfg, at + 4)
         self.assertEqual(distill(con, cfg, at + 5, clock=lambda: at + 5)["facts_created"], 1)
-        self.assertEqual(w.query(proof_query), [("review", "old-review:user"), ("active", "new-confirmation:user")])
+        self.assertEqual(w.query(proof_query), confirmed_rows)
 
         edited = at + 200
         source.update_reply("old-review", at=edited, text="仅助手回复已更新。")
@@ -420,12 +432,12 @@ class FactsTest(IsolatedTest):
         scan(con, cfg, replay + 1)
         result = distill(con, cfg, replay + 2, clock=lambda: replay + 2)
         self.assertEqual((result["done"], result["facts_created"]), (1, 0))
-        self.assertEqual(w.query(proof_query), [("review", "old-review:user"), ("active", "new-confirmation:user")])
+        self.assertEqual(w.query(proof_query), confirmed_rows)
 
-        # 复现修复前留下的两类误绑，确认撤销重评不依赖修复后的写入路径。
+        # 已消费的历史关联不能替代最后一条独立确认。
         con.execute("""
             INSERT INTO fact_evidence SELECT f.id,e.id FROM facts f, source_events e
-            WHERE f.status='active' AND e.message_id IN ('old-review:user','unrelated-ticket')
+            WHERE f.status='active' AND e.message_id='second-proof'
             """)
         source.update("new-confirmation", at=replay + 100, text="请看另一张票据。")
         scan(con, cfg, replay + 1_400_000)
@@ -532,6 +544,116 @@ class FactsTest(IsolatedTest):
             fresh = CandidateFact(Kind.PREFERENCE, text, (events[2],))
             self.assertEqual(insert_candidates(con, pid, jid, (fresh,), "rule_only", at + 6), 0)
         self.assertEqual(self.ws.query("SELECT count(*) FROM facts WHERE status='active'"), [(0,)])
+
+    def test_external_attachment_to_local_preference_survives_original_revocation(self):
+        """
+        同摘要跨来源合并关联，按已绑定证据而非事实最初来源重评；最后撤证清索引。
+
+        @return 无。
+        """
+        from easy_memory.search import search
+        from easy_memory.validation import validate_candidates
+
+        cfg, con = self.memory()
+        source = self.source()
+        text = "我偏好中文回复。"
+        source.thread("local-proof", text=text)
+        source.thread("external-proof", text="长期沟通使用中文更顺畅。", at=AT + 5)
+        at = AT + 1_400_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        jobs = dict(con.execute("SELECT s.thread_id,j.id FROM distill_jobs j JOIN sessions s ON s.id=j.session_id"))
+        project = con.execute("SELECT id FROM projects WHERE external_id='fixture-project'").fetchone()[0]
+        proofs = {r["message_id"].removesuffix(":user"): Evidence("e1", "user", r["excerpt"], r["id"]) for r in con.execute(
+            "SELECT * FROM source_events WHERE role='user'")}
+        with transaction(con):
+            for label, origin, expected in (("local-proof", "rule_only", 1), ("external-proof", "openai_compatible", 0)):
+                packet = EvidencePacket("p_fixture", (proofs[label],))
+                candidates = validate_candidates({"facts": [{"kind": "preference", "text": text,
+                                                             "evidence_ids": ["e1"]}]}, packet, external=origin != "rule_only")
+                self.assertEqual(insert_candidates(con, project, jobs[label], candidates, origin, at + 2), expected)
+            self.assertEqual(con.execute("SELECT count(*) FROM fact_evidence").fetchone()[0], 2)
+            revoke_evidence(con, proofs["local-proof"].event_id, at + 3)
+        self.assertEqual(self.ws.query("SELECT body,status,origin FROM facts"), [(text, "active", "rule_only")])
+        self.assertEqual([row["summary"] for row in search(con, cfg, "中文回复", at + 4)["items"]], [text])
+        with transaction(con):
+            revoke_evidence(con, proofs["external-proof"].event_id, at + 5)
+        self.assertEqual(self.ws.query("SELECT body,status,origin FROM facts"), [(text, "revoked", "rule_only")])
+        self.assertEqual(self.ws.query("SELECT count(*) FROM facts_cjk_fts"), [(0,)])
+        self.assertEqual(search(con, cfg, "中文回复", at + 6)["items"], [])
+
+    def test_only_manual_preference_successor_consumes_old_key_on_rephrasing(self):
+        """
+        使用真实纠偏和自动淘汰建立后继差异，验证新 revision 仍受同一旧键治理。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        source = self.source()
+        labels = ("manual-old", "auto-old", "auto-new", "still-active", "fresh")
+        for i, label in enumerate(labels):
+            source.thread(label, text=f"长期设置的真人佐证 {i}。", at=AT + i)
+        at = AT + 1_400_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        project = con.execute("SELECT id FROM projects WHERE external_id='fixture-project'").fetchone()[0]
+        jobs = dict(con.execute("SELECT s.thread_id,j.id FROM distill_jobs j JOIN sessions s ON s.id=j.session_id"))
+
+        def put(text, now, *names):
+            """
+            将指定当前事件作为已经校验的外部候选写入隔离数据库。
+
+            @param text 新偏好正文。
+            @param now 测试统一时钟。
+            @param names 本候选明确引用的线程夹具键。
+            @return 实际创建事实数。
+            """
+            events = [con.execute("SELECT id,excerpt FROM source_events WHERE message_id=? AND role='user' AND current=1",
+                                  (name + ":user",)).fetchone() for name in names]
+            proof = tuple(Evidence(f"e{i}", "user", row["excerpt"], row["id"]) for i, row in enumerate(events, 1))
+            return insert_candidates(con, project, jobs[names[0]], (CandidateFact(Kind.PREFERENCE, text, proof),),
+                                     "openai_compatible", now)
+
+        with transaction(con):
+            for name, text in zip(labels, ("喜欢默认简短。", "偏好无标题。", "偏好带标题。", "常用终端。")):
+                self.assertEqual(put(text, at + 2, name), 1)
+            a, b, c, _ = con.execute("SELECT id,public_id FROM facts ORDER BY id").fetchall()
+            successor = correct_fact(con, cfg, a["public_id"], "以完整说明为准。", at + 3, kind=Kind.RULE)
+            correct_fact(con, cfg, successor["new_id"], "先概述再展开。", at + 4)
+            apply_retirements(con, project, (Retirement(b["id"], c["id"]),), at + 5)
+            self.assertEqual(put("回复只给精炼结论。", at + 6, "manual-old"), 0)
+            self.assertEqual(put("改用不带章节标题的写法。", at + 6, "auto-old"), 1)
+            self.assertEqual(put("日常操作优先终端。", at + 6, "still-active"), 1)
+
+        source.update("manual-old", at=AT + 50, text="同一条旧消息的自然改写。")
+        scan(con, cfg, at + 7)
+        with transaction(con):
+            self.assertEqual(put("旧来源变更后仍不得回灌。", at + 8, "manual-old"), 0)
+            self.assertEqual(put("独立真人确认写清结论。", at + 8, "manual-old", "fresh"), 1)
+        self.assertEqual(self.ws.query("""
+            SELECT e.message_id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id JOIN source_events e ON e.id=x.event_id
+            WHERE f.body='独立真人确认写清结论。'
+            """), [("fresh:user",)])
+        self.assertEqual(self.ws.query("SELECT old_id,replaced_by FROM fact_retirements"), [(b["id"], c["id"])])
+        self.assertEqual(self.ws.query("SELECT origin,kind FROM facts WHERE supersedes_id=?", (a["id"],)), [("manual", "rule")])
+
+    def test_manual_add_and_correct_use_the_same_1200_byte_limit(self):
+        """
+        人工新增和纠偏均接受完整 1200 字节，超一字节失败且不变更旧事实。
+
+        @return 无。
+        """
+        self.memory()
+        w = self.ws
+        text = "核" * 398 + "\U00020000xy"
+        self.assertEqual(len(text.encode()), 1200)
+        first = w.call("add", text, "--global", "--kind", "note")[0]["public_id"]
+        for args in (("add", text + "x", "--global", "--kind", "note"), ("correct", first, text + "x")):
+            self.assertEqual(w.call(*args, expected=2)[0]["error"]["code"], "E_USAGE")
+        self.assertEqual(w.call("show", first)[0]["body"], text)
+        revised = text[:-1] + "z"
+        second = w.call("correct", first, revised)[0]["new_id"]
+        self.assertEqual(w.call("show", second)[0]["body"], revised)
 
     def test_manual_versions_repeated_correction_and_expiry(self):
         """

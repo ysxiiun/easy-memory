@@ -37,11 +37,11 @@ class CliTest(IsolatedTest):
         @return 无。
         """
         w = self.ws
-        self.assertEqual(w.call("--version", as_json=False)[1], b"emem 0.3.1\n")
+        self.assertEqual(w.call("--version", as_json=False)[1], b"emem 0.3.2\n")
         cfg, _ = self.memory()
         self.assertEqual(cfg.distill["provider"], "rule_only")
-        self.assertEqual(w.call("status")[0]["schema_version"], 2)
-        self.assertEqual(w.query("SELECT version FROM schema_migrations ORDER BY version"), [(1,), (2,)])
+        self.assertEqual(w.call("status")[0]["schema_version"], 3)
+        self.assertEqual(w.query("SELECT version FROM schema_migrations ORDER BY version"), [(1,), (2,), (3,)])
         self.assertEqual(len((w.home / "rules/L0.md").read_bytes()), 576)
 
     def test_v031_ac21_real_sync_loops_advance_without_completing_early(self):
@@ -87,7 +87,7 @@ class CliTest(IsolatedTest):
             self.assertIn("last_progress_at", health)
             checks.append(marker["sync_progress_at"])
 
-        def execute(write_con, config, current, adapter, provider, budget, clock, stats, reasons):
+        def execute(write_con, config, current, adapter, external_allowed, budget, clock, stats, reasons, filtered_reasons):
             """
             在真实蒸馏任务前观察上次回调，完成后模拟任务耗时。
 
@@ -95,19 +95,21 @@ class CliTest(IsolatedTest):
             @param config 当前配置。
             @param current 待蒸馏任务。
             @param adapter 隔离来源适配器。
-            @param provider 本地供应商。
+            @param external_allowed 当前是否允许外发。
             @param budget 独立账本。
             @param clock 原生产时钟，测试用假时钟替换。
             @param stats 任务统计。
             @param reasons 任务原因计数。
+            @param filtered_reasons 模型过滤计数，本地路径为空。
             @return 当前授权是否保持。
             """
             check(write_con)
-            result = execute_job(write_con, config, current, adapter, provider, budget, lambda: tick[0], stats, reasons)
+            result = execute_job(write_con, config, current, adapter, external_allowed, budget, lambda: tick[0], stats,
+                                 reasons, filtered_reasons)
             tick[0] += 90_000
             return result
 
-        def process(write_con, config, item, projects, trigger, provider, budget, adapter, clock, external_allowed, detail):
+        def process(write_con, config, item, projects, trigger, budget, adapter, clock, external_allowed, detail):
             """
             在真实整理处理完作用域后推进时钟，下一作用域观察真实回调。
 
@@ -116,7 +118,6 @@ class CliTest(IsolatedTest):
             @param item 整理作用域。
             @param projects 全局当前项目。
             @param trigger 触发原因。
-            @param provider 本次供应商。
             @param budget 独立账本。
             @param adapter 来源适配器。
             @param clock 原生产时钟，测试用假时钟替换。
@@ -125,7 +126,7 @@ class CliTest(IsolatedTest):
             @return 无。
             """
             check(write_con)
-            _process(write_con, config, item, projects, trigger, provider, budget, adapter,
+            _process(write_con, config, item, projects, trigger, budget, adapter,
                      lambda: tick[0], external_allowed, detail)
             tick[0] += 45_000
 
@@ -184,7 +185,7 @@ class CliTest(IsolatedTest):
         self.assertIn("{" + ",".join(commands) + "}", help_out)
         for command in commands:
             self.assertIn("usage: emem", w.call(command, "--help", as_json=False)[1].decode())
-        self.assertIn(b"emem 0.3.1", w.call("--version", as_json=False)[1])
+        self.assertIn(b"emem 0.3.2", w.call("--version", as_json=False)[1])
         for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "render", "install-launchd"):
             self.assertEqual(w.call(command, expected=3)[0]["error"]["code"], "E_NOT_INITIALIZED")
         sentinel = secrets.token_hex(14)
@@ -506,6 +507,45 @@ class CliTest(IsolatedTest):
             self.assertEqual(w.call("search", "发布")[0]["health_warning"]["code"], "degraded")
             self.assertEqual(len(server.requests), 1)
 
+    def test_sync_preexisting_circuit_uses_only_healthy_distill_fallback(self):
+        """
+        历史归并调用熔断蒸馏首选；预演不写，真实同步只发备选，不制造全局降级或心跳错误。
+
+        @return 无。
+        """
+        w = self.ws
+        _, con = self.memory()
+        at = now_ms()
+        self.source().thread("sync-fallback", at=at - 1_500_000)
+        with HTTPStub() as server:
+            cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "distill_model": "A", "distill_fallback_model": "B", "compact_model": "C"}})
+            ledger = BudgetManager(con, cfg)
+            ended = at - 900_000
+            with transaction(con):
+                for i in range(3):
+                    entry, why = ledger.reserve_compact(1, str(i) * 64, ended - 1, 10, 4, model="A")
+                    self.assertIsNone(why)
+                    ledger.settle_entry(entry, ended, None, "E_PROVIDER_TIMEOUT")
+            w.call("scan")
+            self.assertEqual(w.call("scan")[0]["queued"], 1)
+            before = w.snapshot()
+            self.assertEqual(w.call("distill", "--dry-run")[0]["estimated_provider_calls"], 1)
+            self.assertEqual(w.snapshot(), before)
+            self.assertEqual(server.requests, [])
+            sync = w.call("sync")[0]
+            self.assertFalse(sync["degraded"])
+            self.assertEqual((sync["distill"]["done"], sync["distill"]["fallback"], sync["distill"]["provider_calls"],
+                              sync["distill"]["reasons"]), (1, 0, 1, {}))
+            self.assertEqual([request[3]["model"] for request in server.requests], ["B"])
+            self.assertEqual(w.query("SELECT model FROM usage_ledger WHERE job_id IS NOT NULL"), [("B",)])
+            result = w.call("status")[0]
+            self.assertEqual((result["sync"]["state"], result["sync"]["error"], result["circuit"]["open"],
+                              result["health_warning"]["code"]), ("healthy", None, False, "model_fallback"))
+            self.assertEqual(result["model_fallbacks"], [{"stage": "distill", "provider": "openai_compatible",
+                             "primary_model": "A", "fallback_model": "B", "error_code": "circuit_open",
+                             "failed_at": ended, "retry_after": ended + 3_600_000}])
+
     def test_heartbeat_boundary_circuit_and_lightweight_queries(self):
         """
         验证两倍周期边界、失联、熔断及三种查询均不触发重型诊断。
@@ -529,8 +569,9 @@ class CliTest(IsolatedTest):
             with transaction(con):
                 for i in range(3):
                     queued = job(con, i)
-                    self.assertIsNone(ledger.reserve(queued, AT + i, 10, 3))
-                    ledger.mark_unknown(queued, AT + i + 1, "E_PROVIDER_HTTP")
+                    entry, reason = ledger.reserve(queued, AT + i, 10, 3, model="fixture")
+                    self.assertIsNone(reason)
+                    ledger.settle_entry(entry, AT + i + 1, None, "E_PROVIDER_HTTP")
             for query, limit in queries:
                 output = query(AT + 4)
                 self.assertEqual(output["health_warning"]["code"], "circuit_open")

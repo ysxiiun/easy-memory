@@ -16,14 +16,18 @@ from pathlib import Path
 
 def main() -> int:
     """
-    产生可控文档、故障或挂起，不连接任何服务。
+    产生可控文档、指定模型故障或挂起，不连接任何服务。
 
     @return 伪供应商进程的退出码。
+    @throws OSError 无法写入本轮隔离的请求捕获文件。
     """
     mode = os.environ["EMEM_FIXTURE_MODE"]
     report = Path(os.environ["EMEM_FIXTURE_REPORT"])
     out = json.loads(sys.stdin.read())
     report.write_text(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "files": os.listdir(), "stdin": out}))
+    if mode == "raw":
+        sys.stdout.write(os.environ["EMEM_FIXTURE_RESPONSE"])
+        return 0
     value = {"facts": []}
     if out["schema"] == 2:
         brief = dict.fromkeys(("position", "architecture", "deliverables", "open_items"), "可核实的合成正文")
@@ -33,7 +37,15 @@ def main() -> int:
         value = {"retirements": [], "brief": brief}
     success = {"type": "result", "subtype": "success", "is_error": False,
                "result": json.dumps(value), "usage": {"input_tokens": 30, "output_tokens": 2}}
-    if mode == "no-usage":
+    if mode == "large-project":
+        brief = value["brief"]
+        brief["position"] = ""
+        extra = 20000 - len(json.dumps(brief, ensure_ascii=False, separators=(",", ":")).encode())
+        brief["position"] = "核" * (extra // 3) + "x" * (extra % 3)
+        success["result"] = json.dumps(value)
+    elif mode == "fence-in-envelope":
+        success["result"] = "  ```JSON\r\n" + json.dumps(value) + "\r\n```\n"
+    elif mode == "no-usage":
         del success["usage"]
         success["result"] = value
     elif mode == "duplicate" or mode == "duplicate-in-envelope":
@@ -49,7 +61,8 @@ def main() -> int:
         success["is_error"] = True
     elif mode == "terminal":
         success["stop_reason"] = "max_tokens"
-    elif mode == "exit":
+    elif mode == "exit" or (mode.startswith("exit-model:") and "--model" in sys.argv
+                            and sys.argv[sys.argv.index("--model") + 1] == mode.split(":", 1)[1]):
         print(json.dumps(success))
         return 9
     elif mode == "overflow":

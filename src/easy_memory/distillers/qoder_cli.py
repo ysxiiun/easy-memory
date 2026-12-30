@@ -5,7 +5,9 @@ Qoder 无头蒸馏：隔离工作目录、有限管道和多层结果校验。
 @author Easy Coding With Qoder
 """
 
+import json
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -18,10 +20,16 @@ from pathlib import Path
 from ..errors import EmemError
 from ..models import CompactPacket, Limits
 from ..util import canonical_json
-from ..validation import load_strict_json, validate_usage
+from ..validation import WRAPPER, load_strict_json, validate_usage
 from .base import Packet, ProviderError, ProviderResponse, system_prompt
 
-SUCCESS_REASONS = {None, "", "stop", "end_turn", "stop_sequence", "completed", "success", "complete"}
+SUCCESS_REASONS = (None, "", "stop", "end_turn", "stop_sequence", "completed", "success", "complete")
+REASON_KEYS = ("terminal_reason", "finish_reason", "stop_reason")
+TRANSPORT_KEYS = {"type", "is_error", "truncated", "error", "errors", *REASON_KEYS}
+CANDIDATE_KEYS = {"facts", "retirements", "brief"}
+JSON_STRUCTURE = re.compile(r'"(?:[^"\\]|\\.)*+(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
+JSON_COLON = re.compile(r"[ \t\r\n]*:[ \t\r\n]*")
+JSON_DECODER = json.JSONDecoder()
 
 
 def build_argv(executable: str, workspace: Path, settings: dict, limits: Limits,
@@ -128,59 +136,123 @@ def run_bounded(argv: list[str], cwd: Path, data: bytes, limits: Limits) -> byte
     return bytes(stdout)
 
 
-def parse_result(raw: bytes, model: str, *, compact: bool = False) -> ProviderResponse:
+def _transport_failed(value: dict) -> bool:
     """
-    校验 Qoder 最终信封；Stage 2 的信封内候选交给核心独立校验。
+    统一判断裸对象和结果信封中的失败标志；运输布尔字段只允许缺省或显式 False。
 
-    @param raw 有界 stdout 字节。
-    @param model 配置模型名，缺省则为空。
-    @param compact 是否预期 Stage 2 的无围栏协议。
-    @return 原始候选和可确认用量。
-    @throws ProviderError 编码、信封、截断或裸候选结构失败。
+    @param value 响应根字段，可只包含一个用于识别的字段。
+    @return 是否报告失败、含非法布尔标志或以非成功原因终止。
+    """
+    return (value.get("type") == "error" or "error_code" in value
+            or value.get("is_error", False) is not False or value.get("truncated", False) is not False
+            or bool(value.get("error") or value.get("errors"))
+            or any(value.get(key) not in SUCCESS_REASONS for key in REASON_KEYS))
+
+
+def _looks_like_transport(text: str) -> bool:
+    """
+    严格解析失败后识别根字段，不依赖键前逗号，也不采纳任何子文档。
+
+    @param text 不含外层围栏的待分流原文。
+    @return 是否可识别为明确信封、失败响应或含类型的运输事件。
+    """
+    depth = 0
+    is_object = False
+    keys: set[str] = set()
+    for token in JSON_STRUCTURE.finditer(text):
+        part = token[0]
+        if part in ("{", "["):
+            if depth == 0:
+                if "type" in keys and not keys & CANDIDATE_KEYS:
+                    return True
+                keys.clear()
+                is_object = part == "{"
+            depth += 1
+        elif part in ("}", "]"):
+            depth = max(0, depth - 1)
+        elif is_object and depth == 1:
+            before = token.start() - 1
+            while text[before].isspace():
+                before -= 1
+            previous = text[before]
+            colon = JSON_COLON.match(text, token.end())
+            # 缺冒号时只保留位于明确成员起点的截断键；冒号后的字符串是值。
+            if previous == ":" or (not colon and previous not in "{,"):
+                continue
+            with suppress(ValueError, RecursionError):
+                key = JSON_DECODER.decode(part)
+                keys.add(key)
+                if not colon:
+                    continue
+                if key == "error_code":
+                    return True
+                if key in TRANSPORT_KEYS:
+                    value, _ = JSON_DECODER.raw_decode(text, colon.end())
+                    if (key == "type" and value == "result") or _transport_failed({key: value}):
+                        return True
+    return "type" in keys and not keys & CANDIDATE_KEYS
+
+
+def _load_event_result(text: str) -> dict:
+    """
+    严格解析所有事件行，只接受位于末尾的唯一结果信封。
+
+    @param text 已确定为运输响应的完整、无围栏文本。
+    @return 最终结果信封，不解释信封里的候选。
+    @throws ProviderError 任一行破损、夹有裸候选、缺少唯一终止结果或报告失败。
+    """
+    try:
+        rows = [load_strict_json(line) for line in text.split("\n") if line.strip()]
+    except EmemError:
+        raise ProviderError("E_PROVIDER_RESPONSE") from None
+    if (len(rows) < 2 or any(type(row) is not dict or type(row.get("type")) is not str for row in rows)
+            or rows[-1]["type"] != "result"
+            or any(row["type"] == "result" or _transport_failed(row) or row.keys() & CANDIDATE_KEYS for row in rows[:-1])):
+        raise ProviderError("E_PROVIDER_RESPONSE")
+    return rows[-1]
+
+
+def parse_result(raw: bytes, model: str) -> ProviderResponse:
+    """
+    区分候选文档与运输响应；仅从严格解析的信封提取可确认用量。
+
+    @param raw 已限制长度的 stdout 字节。
+    @param model 配置模型名，可以为空。
+    @return 交给统一候选校验器的原始候选与用量。
+    @throws ProviderError 响应编码、运输信封或事件流不合约。
     """
     try:
         text = raw.decode("utf-8").strip()
-        try:
-            value = load_strict_json(text, fenced=not compact)
-        except EmemError:
-            rows = []
-            for line in text.split("\n"):
-                if not line.strip():
-                    continue
-                try:
-                    row = load_strict_json(line)
-                except EmemError:
-                    if compact and not rows:
-                        raise ProviderError("E_CANDIDATE_INVALID") from None
-                    raise
-                if (type(row) is not dict or type(row.get("type")) is not str
-                        or (compact and row.keys() & {"retirements", "brief"})):
-                    raise ProviderError("E_CANDIDATE_INVALID" if compact and not rows else "E_PROVIDER_RESPONSE")
-                rows.append(row)
-            results = [row for row in rows if row["type"] == "result"]
-            if len(results) != 1 or rows[-1] != results[0] or any(row["type"] == "error" for row in rows):
-                raise ProviderError("E_PROVIDER_RESPONSE")
-            value = results[0]
-        if type(value) is not dict or value.get("type") != "result":
-            expected = {"retirements", "brief"} if compact else {"facts"}
-            if type(value) is not dict or set(value) != expected:
-                raise ProviderError("E_CANDIDATE_INVALID" if compact else "E_PROVIDER_RESPONSE")
-            return ProviderResponse(value, "qoder_cli", model)
-        usage = validate_usage(value.get("usage"), "input_tokens", "output_tokens")
-        if (value.get("subtype") != "success" or value.get("is_error") is not False
-                or "error_code" in value or value.get("errors") or value.get("error") or value.get("truncated")
-                or any(value.get(key) not in tuple(SUCCESS_REASONS)
-                       for key in ("terminal_reason", "finish_reason", "stop_reason"))):
-            raise ProviderError("E_PROVIDER_ENVELOPE", usage=usage if compact else None)
-        payload = value.get("result")
-        if not compact:
-            if isinstance(payload, str):
-                payload = load_strict_json(payload, fenced=True)
-            if not isinstance(payload, dict):
-                raise ProviderError("E_PROVIDER_RESPONSE")
-        return ProviderResponse(payload, "qoder_cli", model, usage, value.get("stop_reason"))
-    except (UnicodeError, EmemError, TypeError):
+    except UnicodeError:
         raise ProviderError("E_PROVIDER_RESPONSE") from None
+
+    try:
+        value = load_strict_json(text, fenced=True)
+    except EmemError:
+        fence = WRAPPER.fullmatch(text)
+        if _looks_like_transport(fence[1] if fence else text):
+            if fence:
+                raise ProviderError("E_PROVIDER_RESPONSE") from None
+            value = _load_event_result(text)
+        elif fence or text.startswith(("{", "```")):
+            return ProviderResponse(text, "qoder_cli", model)
+        else:
+            raise ProviderError("E_PROVIDER_RESPONSE") from None
+
+    if type(value) is not dict:
+        return ProviderResponse(text if type(value) is str else value, "qoder_cli", model)
+
+    envelope = value.get("type") == "result"
+    usage = validate_usage(value.get("usage"), "input_tokens", "output_tokens") if envelope else None
+    if _transport_failed(value) or (
+        envelope and (value.get("subtype") != "success" or value.get("is_error") is not False or "result" not in value)
+    ):
+        raise ProviderError("E_PROVIDER_ENVELOPE" if envelope else "E_PROVIDER_RESPONSE", usage=usage)
+    if envelope:
+        return ProviderResponse(value["result"], "qoder_cli", model, usage, value.get("stop_reason"))
+    if "type" in value and not value.keys() & CANDIDATE_KEYS:
+        raise ProviderError("E_PROVIDER_RESPONSE")
+    return ProviderResponse(value, "qoder_cli", model)
 
 
 class QoderCliDistiller:
@@ -248,4 +320,4 @@ class QoderCliDistiller:
                 raw = run_bounded(args, Path(work), canonical_json(packet.payload()).encode(), limits)
         except OSError:
             raise ProviderError("E_PROVIDER_IO") from None
-        return parse_result(raw, self.model, compact=isinstance(packet, CompactPacket))
+        return parse_result(raw, self.model)

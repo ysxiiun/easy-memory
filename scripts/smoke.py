@@ -48,9 +48,10 @@ def assert_home_isolation(workspace: TemporaryWorkspace, plist: dict) -> None:
 
 def main() -> int:
     """
-    使用伪 T3、独立 HOME 和跨进程可重复观察执行完整冒烟。
+    使用伪 T3 和独立 HOME 验证 Schema v3、默认本地路线、简报与整理回执预算。
 
     @return 零表示全部断言成立。
+    @throws AssertionError CLI 回执、落库或隔离性不满足契约。
     """
     with tempfile.TemporaryDirectory(prefix=".emem-smoke-", dir=ROOT) as root:
         w = TemporaryWorkspace(Path(root))
@@ -74,9 +75,10 @@ def main() -> int:
             fixture.thread("thread:import:excluded", at=time.time_ns() // 1_000_000 - 1_500_000,
                            text="发布前必须输出无关内容")
         initialized = run("init")[0]
-        assert initialized["created"] and initialized["schema_version"] == 2
-        assert w.query("SELECT version FROM schema_migrations ORDER BY version") == [(1,), (2,)]
-        assert run("brief")[0]["state"] == "empty"
+        assert initialized["created"] and initialized["schema_version"] == 3
+        assert w.query("SELECT version FROM schema_migrations ORDER BY version") == [(1,), (2,), (3,)]
+        empty = run("brief")[0]
+        assert empty["state"] == "empty" and empty["model_fallbacks"] == []
         for file in (w.db, w.home / "config.toml", w.home / "rules/L0.md", w.home / "views/global/preferences.md"):
             assert file.is_file()
         w.configure(distill={"provider": "rule_only"})
@@ -113,7 +115,7 @@ def main() -> int:
         assert compacted["refreshed"] == 2 and compacted["provider_calls"] == 0
         for selection in (("--global",), ("--cwd", str(w.project)), ("--project", key)):
             brief, raw = run("brief", *selection)
-            assert brief["state"] == "ready" and brief["mode"] == "local" and len(raw) <= 32000
+            assert brief["state"] == "ready" and brief["mode"] == "local" and len(raw) <= 40000
             assert "projects" not in brief and "发布前必须保留检查记录" in raw.decode()
         brief_paths = (w.home / "views/global/BRIEF.md", w.home / "views/projects" / key / "BRIEF.md")
         assert all(path.is_file() for path in brief_paths)
@@ -156,12 +158,16 @@ def main() -> int:
         synced = run("sync")[0]
         assert {"scan", "distill", "compact", "render"} <= synced.keys()
         assert synced["distill"]["facts_created"] == 0 and not synced["degraded"]
-        assert synced["compact"]["provider_calls"] == 0
+        assert synced["distill"]["provider_calls"] == synced["compact"]["provider_calls"] == 0
+        assert synced["distill"]["filtered_reasons"] == synced["compact"]["filtered_reasons"] == {}
         assert synced["render"]["revision"] == synced["render"]["rendered_revision"]
         assert old_text not in run("brief")[1].decode() and new_text not in run("brief")[1].decode()
         active = run("search", "发布", "--cwd", str(w.project))[0]
         assert "health_warning" not in active and [row["public_id"] for row in active["items"]] == [original]
-        assert run("status")[0]["sync"]["state"] == "healthy"
+        status = run("status")[0]
+        assert status["sync"]["state"] == "healthy" and status["health_warning"] is None
+        assert status["model_fallbacks"] == []
+        assert status["models"] == {stage: {"primary": "", "fallback": ""} for stage in ("distill", "compact")}
         assert run("budget")[0]["day"]["calls"] == 0
         diagnostic = run("doctor")[0]
         assert diagnostic["source"]["error"] is None and diagnostic["provider"]["name"] == "rule_only"
