@@ -441,10 +441,40 @@ class BudgetManager:
             """, (project_id, compact_key, self.provider, model)).fetchone()
         return "interrupted_request" if row else None
 
-    def reserve_compact(self, project_id: int, compact_key: str, now: int, input_units: int,
-                        output_units: int, *, model: str) -> tuple[int | None, str | None]:
+    def compact_blocker(self, project_id: int, compact_key: str, now: int, *, model: str, force: bool) -> str | None:
         """
-        在同一事务检查整理重放和共用额度，只为合格的实际目标写账本。
+        只读检查整理重放及同输入的连续候选失败；强刷只豁免候选冷却。
+
+        @param project_id 整理作用域内部 ID。
+        @param compact_key 实际可发送输入的稳定指纹。
+        @param now 当前 UTC 毫秒。
+        @param model 实际目标模型；候选冷却不区分模型。
+        @param force 当前作用域是否显式强刷。
+        @return 阻断原因，无冲突时为 None。
+        @throws sqlite3.Error 无法读取账本。
+        """
+        reason = self.compact_replay_blocker(project_id, compact_key, model=model)
+        if reason or force:
+            return reason
+
+        rows = self.con.execute("""
+            SELECT compact_key,ended_at,error_code FROM usage_ledger
+            WHERE compact_project_id=? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 2
+            """, (project_id,)).fetchall()
+        if len(rows) != 2:
+            return None
+        latest, previous = rows
+        if (abs(latest["ended_at"] - previous["ended_at"]) < self.cooldown_ms
+                and now < latest["ended_at"] + self.cooldown_ms
+                and all(row["compact_key"] == compact_key
+                        and (row["error_code"] or "").partition(":")[0] == "E_CANDIDATE_INVALID" for row in rows)):
+            return "candidate_cooldown"
+        return None
+
+    def reserve_compact(self, project_id: int, compact_key: str, now: int, input_units: int,
+                        output_units: int, *, model: str, force: bool = False) -> tuple[int | None, str | None]:
+        """
+        在同一事务检查整理重放、候选冷却和共用额度，只为合格的实际目标写账本。
 
         @param project_id 整理作用域内部 ID。
         @param compact_key 本轮稳定输入指纹。
@@ -452,10 +482,11 @@ class BudgetManager:
         @param input_units 完整请求的输入预占量。
         @param output_units 最大输出预占量。
         @param model 实际目标模型。
+        @param force 当前作用域是否显式强刷。
         @return 账本主键与降级原因，仅成功预占时有主键。
         @throws sqlite3.Error 无法读取或写入账本。
         """
-        reason = (self.compact_replay_blocker(project_id, compact_key, model=model)
+        reason = (self.compact_blocker(project_id, compact_key, now, model=model, force=force)
                   or self.eligibility(now, input_units, output_units, model=model))
         if reason:
             return None, reason

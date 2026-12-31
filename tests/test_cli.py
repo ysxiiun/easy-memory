@@ -42,7 +42,7 @@ class CliTest(IsolatedTest):
         @return 无。
         """
         w = self.ws
-        self.assertEqual(w.call("--version", as_json=False)[1], b"emem 0.3.2\n")
+        self.assertEqual(w.call("--version", as_json=False)[1], b"emem 0.3.3\n")
         cfg, _ = self.memory()
         self.assertEqual(cfg.distill["provider"], "rule_only")
         self.assertEqual(w.call("status")[0]["schema_version"], 3)
@@ -139,7 +139,8 @@ class CliTest(IsolatedTest):
                 patch("easy_memory.distill.execute_job", side_effect=execute), \
                 patch("easy_memory.compact._process", side_effect=process):
             result = dispatch(parser.parse_args(["sync"]), w.home, started)
-        self.assertEqual((result["distill"]["done"], result["compact"]["refreshed"]), (9, 2))
+        self.assertEqual((result["distill"]["done"], result["compact"]["refreshed"], result["compact"]["provisional"]),
+                         (9, 1, 1))
         self.assertEqual(tick[0] - started, 900_000)
         self.assertEqual(checks, [started + 90_000 * i for i in range(10)] + [started + 855_000])
         self.assertEqual(read_heartbeat(cfg), {"last_scan_at": started, "last_sync_at": tick[0]})
@@ -191,7 +192,7 @@ class CliTest(IsolatedTest):
         self.assertIn("{" + ",".join(commands) + "}", help_out)
         for command in commands:
             self.assertIn("usage: emem", w.call(command, "--help", as_json=False)[1].decode())
-        self.assertIn(b"emem 0.3.2", w.call("--version", as_json=False)[1])
+        self.assertIn(b"emem 0.3.3", w.call("--version", as_json=False)[1])
         for command in ("brief", "compact", "projects", "recent", "status", "doctor", "budget", "reset-circuit",
                         "render", "install-launchd"):
             self.assertEqual(w.call(command, expected=3)[0]["error"]["code"], "E_NOT_INITIALIZED")
@@ -460,7 +461,7 @@ class CliTest(IsolatedTest):
         with HTTPStub() as server:
             w.configure(distill={"provider": "openai_compatible",
                                  "openai_compatible": {"model": "fixture", "base_url": server.base}})
-            for i in range(5):
+            for i in range(10):
                 w.call("add", f"本地规则第 {i} 条", "--kind", "rule", "--cwd", str(w.project))
             failed = w.call("sync", expected=4)[0]
             self.assertEqual(failed["error"]["code"], "E_SOURCE_UNAVAILABLE")
@@ -516,7 +517,7 @@ class CliTest(IsolatedTest):
 
     def test_sync_preexisting_circuit_uses_only_healthy_distill_fallback(self):
         """
-        历史归并调用熔断蒸馏首选；预演不写，真实同步只发备选，不制造全局降级或心跳错误。
+        历史归并调用熔断蒸馏首选；蒸馏只发备选，全局首次整理仍走独立首选。
 
         @return 无。
         """
@@ -524,7 +525,11 @@ class CliTest(IsolatedTest):
         _, con = self.memory()
         at = now_ms()
         self.source().thread("sync-fallback", at=at - 1_500_000)
+        w.call("add", "输出必须包含合成验收结论。", "--kind", "rule", "--global")
         with HTTPStub() as server:
+            from tests.test_compact import valid_response
+
+            server.respond = lambda payload: valid_response(payload) if payload["model"] == "C" else server.body
             cfg = w.configure(distill={"provider": "openai_compatible", "openai_compatible": {
                 "base_url": server.base, "distill_model": "A", "distill_fallback_model": "B", "compact_model": "C"}})
             ledger = BudgetManager(con, cfg)
@@ -544,7 +549,8 @@ class CliTest(IsolatedTest):
             self.assertFalse(sync["degraded"])
             self.assertEqual((sync["distill"]["done"], sync["distill"]["fallback"], sync["distill"]["provider_calls"],
                               sync["distill"]["reasons"]), (1, 0, 1, {}))
-            self.assertEqual([request[3]["model"] for request in server.requests], ["B"])
+            self.assertEqual([request[3]["model"] for request in server.requests], ["B", "C"])
+            self.assertEqual(sync["compact"]["items"][-1]["trigger"], "initial")
             self.assertEqual(w.query("SELECT model FROM usage_ledger WHERE job_id IS NOT NULL"), [("B",)])
             result = w.call("status")[0]
             self.assertEqual((result["sync"]["state"], result["sync"]["error"], result["circuit"]["open"],

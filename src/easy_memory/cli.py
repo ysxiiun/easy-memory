@@ -230,7 +230,7 @@ def _add_project(con, config: Config, args: argparse.Namespace):
     if is_local_project(str(cwd), config.source["local_roots"]) is None or project_ignored(
             config.source["ignore_projects"], str(cwd), cwd.name, cwd):
         raise EmemError("E_NOT_FOUND")
-    project = register_project(con, ProjectRef("manual", str(cwd), cwd.name, cwd))
+    project = register_project(con, ProjectRef("manual", str(cwd), cwd.name, cwd), config=config)
     return con.execute("SELECT * FROM projects WHERE id=?", (project,)).fetchone()
 
 

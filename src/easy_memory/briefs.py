@@ -9,9 +9,11 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from .config import Config
+from .database import bump_revision, invalidate_briefs
 from .facts import VALID, enabled_projects
 from .models import (
     BRIEF_RESPONSE_BYTES, GLOBAL_BRIEF_BYTES, GLOBAL_DISPLAY_BYTES, PROJECT_BRIEF_BYTES,
@@ -19,15 +21,22 @@ from .models import (
 )
 from .preprocess import REDACTED, classify_sensitivity, extract_entities
 from .schema import schema_version
-from .util import DAY_MS, canonical_json, clip_bytes, conservative_units, digest, iso_time, normalize_text
+from .util import DAY_MS, as_datetime, canonical_json, clip_bytes, conservative_units, digest, iso_time, normalize_text
 from .validation import (
     EMPTY_SECTION, PROJECT_SECTIONS, THEME_LINE, THEME_PREFIX, TRANSIENT, global_summary_noise, profile_text,
     statement_key, summary_sentences,
 )
 
-MIN_NEW_FACTS = 5
+MIN_NEW_FACTS = 10
+PROJECT_COOLDOWN_MS = 2 * 3_600_000
 BRIEF_WINDOW_MS = 21 * DAY_MS
-BRIEF_POLICY = "dualtrack-v3"
+BRIEF_POLICY = "dualtrack-v4"
+GLOBAL_HASH_VERSION = "g1"
+FACT_STATE_FIELDS = ("id", "digest", "kind", "origin", "valid_from", "valid_to", "expires_at",
+                     "occurred_at", "recorded_at", "job_sensitive")
+HISTORICAL_VALID = """f.status IN ('active','expired','superseded') AND f.recorded_at<=:now AND f.valid_from<=:now
+                      AND (f.valid_to IS NULL OR f.valid_to>:now) AND (f.expires_at IS NULL OR f.expires_at>:now)
+                      AND (f.retired_at IS NULL OR f.retired_at>:now)"""
 PROFILE_LOCAL = re.compile(r"本(?:项目|仓|模块)|该(?:项目|仓|模块)|当前(?:项目|仓|模块)|项目内|仅限此|\bthis (?:project|repo(?:sitory)?|module)\b", re.I)
 CROSS_PROJECT = re.compile(
     r"(?:所有(?:的)?|任何|每个|各个|任意|不同)(?:项目|仓库|会话|对话|回复)|跨(?:项目|仓库|会话)"
@@ -138,7 +147,15 @@ class BriefInput:
 
     source_hash: str
 
+    snapshot_hash: str
+
     body: dict | None = None
+
+    project_names: dict[str, str] | None = None
+
+    has_project_inputs: bool = False
+
+    global_dirty: bool = False
 
     @property
     def pid(self) -> int:
@@ -179,39 +196,181 @@ class BriefInput:
     @property
     def pending_global(self) -> bool:
         """
-        读取随项目正式刷新保存的全局联动标记。
+        读取随项目正文实际更新持久化的待刷新标记，不用于拒读。
 
-        @return 是否仍需刷新全局正文。
+        @return 是否尚有待全局消费的已提交变更。
         """
         return self.stored is not None and bool(self.stored["pending_global"])
 
+    @property
+    def has_input(self) -> bool:
+        """
+        统一判断项目事实或全局项目入口是否仍有有效输入。
+
+        @return 作用域是否非空。
+        """
+        return bool(self.facts) or self.has_project_inputs
+
+    @property
+    def formal(self) -> bool:
+        """
+        区分可服务的正式正文与临时草稿，不以当前输入是否匹配代替。
+
+        @return 是否有可服务的正式正文。
+        """
+        return self.body is not None and self.stored["mode"] != "provisional"
+
+    @property
+    def matches_input(self) -> bool:
+        """
+        判断已存正文是否依然对应当下材料，不代表可以直接外发。
+
+        @return 当前输入和正文指纹是否一致。
+        """
+        return self.stored is not None and self.stored["source_hash"] == self.source_hash
+
+    @property
+    def last_compacted_at(self) -> int | None:
+        """
+        查询上次正式提交时间，显式失效也不清除这段历史。
+
+        @return 已记录的 UTC 毫秒，未曾正式提交时为 None。
+        """
+        return self.stored["last_compacted_at"] if self.stored is not None else None
+
     def due(self, now: int) -> str | None:
         """
-        用 ID 集差及正式整理时间判断节奏，不以活动条数的净增量判断。
+        用 ID 集差及正式整理时间判断项目节奏；数量满足时优先于时间触发。
 
         @param now 当前 UTC 毫秒。
         @return 正式触发依据，无新事实或未到阈值时为 None。
         """
-        if len(self.new) >= MIN_NEW_FACTS:
-            return "count"
         if not self.new:
             return None
-        reference = self.stored["last_compacted_at"] if self.stored is not None else None
-        if reference is None:
-            reference = min(f["recorded_at"] for f in self.facts if f["id"] in self.new)
+        last = self.last_compacted_at
+        if len(self.new) >= MIN_NEW_FACTS and (last is None or now - last >= PROJECT_COOLDOWN_MS):
+            return "count"
+
+        reference = last if last is not None else min(f["recorded_at"] for f in self.facts if f["id"] in self.new)
         return "interval" if now - reference >= DAY_MS else None
+
+    def global_trigger(self, config: Config, now: int, *, force: bool = False, project_may_change: bool = False) -> str:
+        """
+        依据当地自然日和实质变化判断全局整理，允许预演估计先行项目对全局的影响。
+
+        @param config 自然日使用的生效时区。
+        @param now 本轮调度 UTC 毫秒。
+        @param force 是否强刷全局作用域。
+        @param project_may_change 预演中先处理的项目是否可能提供新正式正文。
+        @return 当前全局触发标签。
+        """
+        if not self.has_input:
+            return "empty"
+        if force:
+            return "force"
+        last = self.last_compacted_at
+        if last is None:
+            return "initial"
+        if (self.global_dirty or project_may_change) and as_datetime(now, config.tz).date() > as_datetime(last, config.tz).date():
+            return "daily"
+        return "not_due"
 
 
 def _evidence_state(row: sqlite3.Row) -> tuple:
     """
-    选择影响证据资格的稳定字段，不把读操作时间作为版本。
+    只取直接证据的稳定组成项，会话摘要、忙闲及间接敏感信号留给外发复核。
 
     @param row 关系、事件与会话连接行。
     @return 指纹的有序本地组成项。
     """
     return (row["id"], row["content_hash"], row["role"], row["current"], row["forgotten"],
-            classify_sensitivity(row["excerpt"]), row["sid"], row["session_project"], row["session_digest"],
-            row["thread_id"], row["state"] not in {"ready", "clean"}, row["session_sensitive"], row["job_sensitive"])
+            classify_sensitivity(row["excerpt"]), row["sid"], row["session_project"], row["thread_id"], row["job_sensitive"])
+
+
+def _selected_facts(con: sqlite3.Connection, pids: str, now: int, *, historical: bool = False) -> dict[int, tuple]:
+    """
+    按有效性、遗忘和活跃窗口选择简报事实；旧格式全局摘要可用历史时点估计材料变化。
+
+    @param con 当前 SQLite 快照。
+    @param pids 可见内部项目 ID 的 JSON 数组。
+    @param now 当前或上次正式整理的 UTC 毫秒。
+    @param historical 是否按双时间轴回看历史有效事实。
+    @return 按作用域分组的简报输入。
+    """
+    validity = HISTORICAL_VALID if historical else VALID
+    facts = defaultdict(list)
+    for row in con.execute(f"""
+        SELECT f.*, coalesce(j.reason='sensitive_evidence',0) AS job_sensitive
+        FROM facts f LEFT JOIN distill_jobs j ON j.id=f.job_id
+        WHERE ({validity}) AND f.project_id IN (SELECT value FROM json_each(:pids))
+          AND (f.project_id<>1 OR f.kind IN ('preference','rule'))
+          AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.project_id=f.project_id
+                         AND t.target='fact' AND t.digest=f.digest)
+        ORDER BY f.id
+        """, {"now": now, "pids": pids}):
+        facts[row["project_id"]].append(row)
+    return {pid: _brief_rows(rows, now) for pid, rows in facts.items()}
+
+
+def _global_materials(overall: BriefInput, projects: list[BriefInput]) -> tuple:
+    """
+    只比较显式全局事实、活跃项目集合和有效画像，项目正式更新另由持久标记表达。
+
+    @param overall 显式全局作用域。
+    @param projects 本轮可见活跃项目。
+    @return 不随项目阅读时间和活跃顺序变化的全局材料。
+    """
+    return ([(f["id"], f["digest"]) for f in overall.facts], sorted(p.key for p in projects),
+            sorted((f["kind"], f["body"]) for f in profile_rows(overall, projects)))
+
+
+def _legacy_scope_hash(overall: BriefInput, projects: list[BriefInput]) -> str:
+    """
+    仅在旧正文省略主线时重算旧版摘要，区分当时已排除和仅裁掉了主线的项目。
+
+    @param overall 上次正式整理时的显式全局材料。
+    @param projects 某个待核实的旧版活跃项目集合，沿用旧排序。
+    @return 可与存量 0.3.2 摘要比较的指纹，不用于本轮内容或外发判断。
+    """
+    def legacy_project(item: BriefInput) -> str:
+        """
+        按旧版入参次序重建一个作用域的指纹。
+
+        @param item 上次整理时的事实与目前可核实的关联证据。
+        @return 旧版作用域指纹。
+        """
+        state = []
+        for fact in item.facts:
+            proofs = []
+            for row in item.evidence[fact["id"]]:
+                stable = _evidence_state(row)
+                proofs.append((*stable[:8], row["session_digest"], stable[8], row["state"] not in {"ready", "clean"},
+                               row["session_sensitive"], stable[-1]))
+            state.append(([fact[key] for key in FACT_STATE_FIELDS], proofs))
+        return digest([2, "dualtrack-v3", tuple(item.project), state])
+
+    children = []
+    for project in projects:
+        key = legacy_project(project)
+        stored = project.stored
+        body = json.loads(stored["brief_json"]) if stored is not None and stored["source_hash"] == key else None
+        children.append((project.key, key, digest(body)))
+    return digest([legacy_project(overall), children])
+
+
+def global_visibility_scope(con: sqlite3.Connection, visible: set[int]) -> tuple[str, list[int]]:
+    """
+    绑定可能贡献过全局材料的隐藏项目；从未有事实的项目不影响已有正文。
+
+    @param con 当前 SQLite 快照。
+    @param visible 当前可用的内部项目 ID。
+    @return 现有全局指纹的可见性前缀和被排除的项目 ID。
+    """
+    hidden = [pid for (pid,) in con.execute("""
+        SELECT p.id FROM projects p WHERE p.id<>1 AND EXISTS(SELECT 1 FROM facts f WHERE f.project_id=p.id)
+        ORDER BY p.id
+        """) if pid not in visible]
+    return GLOBAL_HASH_VERSION + digest(hidden)[:31], hidden
 
 
 def collect_inputs(con: sqlite3.Connection, config: Config, now: int) -> dict[int, BriefInput]:
@@ -224,22 +383,25 @@ def collect_inputs(con: sqlite3.Connection, config: Config, now: int) -> dict[in
     @return 以内部项目 ID 索引的当前简报输入。
     """
     projects = enabled_projects(con, config)
-    params = {"now": now, "pids": canonical_json([p["id"] for p in projects])}
-    facts, evidence, baseline = defaultdict(list), defaultdict(list), defaultdict(set)
+    visible_ids = {p["id"] for p in projects}
+    pids = canonical_json(sorted(visible_ids))
+    evidence, baseline, stored = defaultdict(list), defaultdict(set), {}
+    if schema_version(con) >= 2:
+        stored = {row["project_id"]: row for row in con.execute("SELECT * FROM briefs")}
+        for pid, fact_id in con.execute("SELECT project_id,fact_id FROM brief_baseline"):
+            baseline[pid].add(fact_id)
 
-    for row in con.execute(f"""
-        SELECT f.*, coalesce(j.reason='sensitive_evidence',0) AS job_sensitive
-        FROM facts f LEFT JOIN distill_jobs j ON j.id=f.job_id
-        WHERE ({VALID}) AND f.project_id IN (SELECT value FROM json_each(:pids))
-          AND (f.project_id<>1 OR f.kind IN ('preference','rule'))
-          AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.project_id=f.project_id
-                         AND t.target='fact' AND t.digest=f.digest)
-        ORDER BY f.id
-        """, params):
-        facts[row["project_id"]].append(row)
-
-    selected = {pid: _brief_rows(rows, now) for pid, rows in facts.items()}
-    ids = canonical_json([f["id"] for group in selected.values() for f in group])
+    selected = _selected_facts(con, pids, now)
+    global_row = stored.get(1)
+    old = global_row["source_hash"] if global_row is not None else None
+    legacy = bool(old and not old.startswith(GLOBAL_HASH_VERSION) and global_row["last_compacted_at"] is not None)
+    history = {}
+    if legacy:
+        # 裁剪后的旧正文不一定列出当时全部项目，回看仍登记为启用的项目以识别当前的排除变化。
+        history_pids = canonical_json([pid for (pid,) in con.execute("SELECT id FROM projects WHERE enabled=1")]) if global_row["limited"] else pids
+        history = _selected_facts(con, history_pids, global_row["last_compacted_at"], historical=True)
+    ids = canonical_json(sorted({f["id"] for groups in (selected, history) for pid, group in groups.items()
+                                 if pid in visible_ids for f in group}))
     for row in con.execute("""
         SELECT fe.fact_id,e.id,e.event_key,e.role,e.content_hash,e.current,e.excerpt,e.message_id,e.run_id,
           s.id AS sid,s.project_id AS session_project,s.digest AS session_digest,s.thread_id,s.state,
@@ -255,46 +417,122 @@ def collect_inputs(con: sqlite3.Connection, config: Config, now: int) -> dict[in
         """, (REDACTED, ids)):
         evidence[row["fact_id"]].append(row)
 
-    stored = {}
-    if schema_version(con) >= 2:
-        stored = {row["project_id"]: row for row in con.execute("SELECT * FROM briefs")}
-        for pid, fact_id in con.execute("SELECT project_id,fact_id FROM brief_baseline"):
-            baseline[pid].add(fact_id)
     result = {}
     for project in projects:
         pid = project["id"]
         rows = selected.get(pid, ())
         proof = {f["id"]: tuple(evidence[f["id"]]) for f in rows}
-        fact_state = [([f[k] for k in ("id", "digest", "kind", "origin", "valid_from", "valid_to", "expires_at",
-                                       "occurred_at", "recorded_at", "job_sensitive")],
-                       [_evidence_state(e) for e in proof[f["id"]]]) for f in rows]
-        result[pid] = BriefInput(project, rows, proof, stored.get(pid), frozenset(proof) - baseline[pid],
-                                 digest([2, BRIEF_POLICY, tuple(project), fact_state]))
-    for item in result.values():
-        if item.pid != 1:
+        fact_state = [([f[key] for key in FACT_STATE_FIELDS], [_evidence_state(e) for e in proof[f["id"]]]) for f in rows]
+        checksum = digest([BRIEF_POLICY, tuple(project), fact_state])
+        item = result[pid] = BriefInput(project, rows, proof, stored.get(pid), frozenset(proof) - baseline[pid],
+                                        checksum, checksum)
+        if pid != 1:
             item.body = _ready_body(item)
+
     overall = result.get(1)
-    if overall is not None:
-        active = active_projects(result)
-        overall.source_hash = digest([overall.source_hash, [(p.key, p.source_hash, digest(p.body)) for p in active]])
-        overall.body = _ready_body(overall)
-        visible = {p.key for p in active}
-        if overall.body is not None and any(row["project"] not in visible for row in overall.body["workstreams"]):
-            overall.body = None
+    if overall is None:
+        return result
+
+    active = active_projects(result)
+    overall.has_project_inputs = bool(active)
+    overall.project_names = {p.key: p.name for p in result.values() if p.pid != 1}
+    scope, hidden = global_visibility_scope(con, visible_ids)
+    materials = _global_materials(overall, active)
+    overall.source_hash = scope + digest(materials)[:31]
+    overall.snapshot_hash = digest([overall.snapshot_hash, overall.source_hash, [
+        (p.key, p.source_hash, p.body if p.formal and p.matches_input else None) for p in active]])
+    overall.body = _ready_body(overall)
+    if overall.body is not None and (
+            any(row["project"] not in overall.project_names for row in overall.body["workstreams"])
+            or (hidden and not old.startswith(scope) and _hidden_profile(con, hidden, now, global_row["generated_at"]))):
+        overall.body = None
+
+    overall.global_dirty = overall.pending_global or overall.body is None or set(overall.evidence) != baseline[1]
+    if not overall.global_dirty and legacy:
+        listed = {row["project"] for row in overall.body["workstreams"]}
+        active_keys = set(materials[1])
+        limited = bool(global_row["limited"])
+        overall.global_dirty = bool(listed - active_keys or (not limited and active_keys - listed))
+        if not overall.global_dirty:
+            prior = {pid: replace(item, facts=rows, evidence={f["id"]: evidence[f["id"]] for f in rows})
+                     for pid, item in result.items() if (rows := history.get(pid, ())) or pid == 1}
+            prior_projects = active_projects(prior)
+            overall.global_dirty = materials != _global_materials(prior[1], prior_projects)
+            if limited and not overall.global_dirty:
+                if any(rows for pid, rows in history.items() if pid not in visible_ids):
+                    overall.global_dirty = old != _legacy_scope_hash(prior[1], prior_projects)
+                elif active_keys - listed:
+                    represented = [p for p in prior_projects if p.key in listed]
+                    overall.global_dirty = old == _legacy_scope_hash(prior[1], represented)
+    elif not overall.global_dirty and old.startswith(GLOBAL_HASH_VERSION):
+        # 可见范围签名只保护隐私，未影响实际材料的排除改动不触发正式刷新。
+        overall.global_dirty = old[-31:] != overall.source_hash[-31:]
     return result
+
+
+def _hidden_profile(con: sqlite3.Connection, hidden: list[int], now: int, generated_at: int) -> bool:
+    """
+    保守识别排除项目在当前或正文生成时存在的画像材料，包括已自然老化的历史贡献。
+
+    @param con 当前 SQLite 快照。
+    @param hidden 已禁用或已被可见性规则排除的内部项目 ID。
+    @param now 当前 UTC 毫秒。
+    @param generated_at 正文生成的 UTC 毫秒。
+    @return 是否无法排除该正文依赖隐藏项目的偏好或规则。
+    """
+    history = HISTORICAL_VALID.replace(":now", ":generated")
+    return con.execute(f"""
+        SELECT 1 FROM facts f WHERE project_id IN (SELECT value FROM json_each(:hidden))
+          AND kind IN ('preference','rule') AND (({VALID}) OR ({history})) LIMIT 1
+        """, {"hidden": canonical_json(hidden), "now": now, "generated": generated_at}).fetchone() is not None
 
 
 def _ready_body(item: BriefInput) -> dict | None:
     """
-    仅解码与当前有效输入匹配并且不待联动的 SQLite 正文。
+    保留非空作用域的合法正式正文，只有临时稿必须继续匹配当前输入。
 
-    @param item 已计算指纹的作用域。
-    @return 当前简报正文或 None。
+    @param item 已计算有效输入及指纹的作用域。
+    @return 基础结构完整的简报正文或 None。
     """
     row = item.stored
-    if row is None or item.pending_global or row["source_hash"] != item.source_hash:
+    if row is None or row["brief_json"] is None or not item.has_input:
         return None
-    return json.loads(row["brief_json"])
+    if row["mode"] == "provisional" and not item.matches_input:
+        return None
+    try:
+        body = json.loads(row["brief_json"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    if item.pid == 1:
+        work = body.get("workstreams")
+        if (isinstance(body.get("preferences"), str) and isinstance(work, list)
+                and all(isinstance(entry, dict) and isinstance(entry.get("project"), str)
+                        and isinstance(entry.get("summary"), str) for entry in work)):
+            return body
+    elif all(isinstance(body.get(key), str) for key in PROJECT_SECTIONS):
+        return body
+    return None
+
+
+def clear_empty_briefs(con: sqlite3.Connection, inputs: Iterable[BriefInput]) -> bool:
+    """
+    落实已确认的零输入，不让旧正文在后来重新有输入时复活。
+
+    @param con 当前写事务。
+    @param inputs 已采集且需要核对归零的作用域。
+    @return 是否清除了任一存量正文或全局待刷新标记。
+    """
+    empty = {item.pid for item in inputs if not item.has_input and item.stored is not None
+             and (item.stored["brief_json"] is not None or item.pending_global)}
+    if not empty:
+        return False
+    invalidate_briefs(con, empty, include_global=False)
+    if 1 in empty:
+        con.execute("UPDATE briefs SET pending_global=0 WHERE project_id=1")
+    bump_revision(con)
+    return True
 
 
 def active_projects(inputs: dict[int, BriefInput]) -> list[BriefInput]:
@@ -582,7 +820,8 @@ def _work_summary(project: BriefInput) -> str:
                 lines.append(prefix + "；".join(chosen) + "。")
         return "\n".join(lines) or EMPTY_SECTION
 
-    body = project.body or project_projection(rows, section_bytes=WORKSTREAM_SUMMARY_BYTES * 2)[0]
+    body = project.body if project.matches_input else None
+    body = body or project_projection(rows, section_bytes=WORKSTREAM_SUMMARY_BYTES * 2)[0]
     placeholders = {EMPTY_SECTION, f"当前有 {len(project.facts)} 条有效记录。", f"当前有 {len(rows)} 条有效记录。"}
     sections = []
     for key in ("position", "open_items", "deliverables", "architecture"):
@@ -672,18 +911,23 @@ def public_brief(item: BriefInput | None, projects: list[BriefInput], config: Co
     global_scope = item is None or item.pid == 1
     projects = sorted(projects, key=lambda p: recency_key(p.latest, p.key))
     row = item.stored if item and item.body is not None else None
-    has_input = item is not None and bool(item.facts or global_scope and projects)
+    has_input = item is not None and item.has_input
     body = item.body if row is not None else None
     data = {"scope": "global" if global_scope else "project", "project": item.key if item else "global",
             "project_name": item.name if item else "全局", "state": "ready" if row else "pending" if has_input else "empty",
             "mode": row["mode"] if row else None, "provider": row["provider"] if row else None,
             "generated_at": iso_time(row["generated_at"], config.tz) if row else None,
-            "last_compacted_at": iso_time(item.stored["last_compacted_at"], config.tz) if item and item.stored else None,
+            "last_compacted_at": iso_time(item.last_compacted_at, config.tz) if item else None,
             "active_facts": len(item.facts) if item else 0, "new_active": len(item.new) if item else 0,
             "limited": bool(row and row["limited"]), "fallback_reason": row["fallback_reason"] if row else None,
-            "brief": display_global(body, {p.key: p.name for p in projects}) if global_scope and body is not None else body}
+            "brief": display_global(body, item.project_names) if global_scope and body is not None else body}
     if global_scope:
         data["active_projects"] = len(projects)
+        if (shown := data["brief"]) is not None:
+            work = shown["workstreams"]
+            while work and conservative_units(canonical_json(shown)) > GLOBAL_DISPLAY_BYTES:
+                work.pop()
+                data["limited"] = True
     if migration_required:
         data["migration_required"] = True
     if warning:
@@ -744,5 +988,6 @@ def brief_status(con: sqlite3.Connection, config: Config, now: int) -> dict:
             "projects_pending": sum(p.body is None for p in projects),
             "projects_due": sum(p.due(now) is not None for p in projects),
             "global_state": public_brief(overall, projects, config)["state"],
-            "global_pending": bool(overall and overall.pending_global),
+            "global_due": bool(overall and overall.global_trigger(config, now) in {"initial", "daily"}),
+            "global_pending": bool(overall and overall.has_input and overall.global_dirty),
             "fallback_reasons": dict(Counter(p.stored["fallback_reason"] for p in ready if p.stored["fallback_reason"]))}

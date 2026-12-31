@@ -163,6 +163,9 @@ class QoderCliTest(IsolatedTest):
                                                  "occurred_at": 999, "manual": True}])
         prompt = sent["argv"][sent["argv"].index("--system-prompt") + 1]
         self.assertIn("retirements", prompt)
+        for instruction in ("长期用户画像与项目索引地图", "定位、阶段和核心关键词", "同一 summary 内按独立议题换行",
+                            "项目技术实现方案、表名、开关名、单号、提交 hash、日志及具体参数数值"):
+            self.assertIn(instruction, prompt)
         self.assertNotIn("本地旧阶段额外指令", prompt)
         self.assertNotIn("合成项目约定。", prompt)
         size = len(prompt.encode()) + len(json.dumps(sent["stdin"], ensure_ascii=False, sort_keys=True,

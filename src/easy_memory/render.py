@@ -9,7 +9,7 @@ import html
 import re
 from collections import defaultdict
 
-from .briefs import BriefInput, collect_inputs
+from .briefs import BriefInput, clear_empty_briefs, collect_inputs
 from .config import Config, managed_path
 from .database import transaction
 from .errors import EmemError
@@ -276,6 +276,8 @@ def render_all(con, config: Config, now: int) -> dict:
     """
     with transaction(con):
         expire_facts(con, now)
+        inputs = collect_inputs(con, config, now)
+        clear_empty_briefs(con, inputs.values())
     revision, rendered = con.execute("SELECT revision,rendered FROM view_state WHERE id=1").fetchone()
     projects = {p["id"]: p for p in enabled_projects(con, config)}
     params = {"now": now, "projects": canonical_json(list(projects))}
@@ -294,7 +296,6 @@ def render_all(con, config: Config, now: int) -> dict:
     l0 = render_l0()
     output["rules/L0.md"] = l0
     brief_output = {}
-    inputs = collect_inputs(con, config, now)
     names = {p.key: p.name for p in inputs.values()}
     for item in inputs.values():
         if item.body is not None and (item.pid == 1 or PROJECT_KEY.fullmatch(item.key)):

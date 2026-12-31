@@ -142,11 +142,12 @@ def claim_job(con, job_id: int) -> bool:
     return con.execute("UPDATE distill_jobs SET state='running' WHERE id=? AND state='queued'", (job_id,)).rowcount == 1
 
 
-def commit_result(con, job, candidates, origin: str, now: int, reason: str | None) -> int:
+def commit_result(con, config: Config, job, candidates, origin: str, now: int, reason: str | None) -> int:
     """
     与授权复核和账本结算同事务写入事实、证据、索引及任务结果。
 
     @param con 当前写事务的记忆库连接。
+    @param config 提交时使用的可见性配置。
     @param job 当前任务行。
     @param candidates 核心校验后的事实。
     @param origin 实际生成事实的供应商。
@@ -154,7 +155,7 @@ def commit_result(con, job, candidates, origin: str, now: int, reason: str | Non
     @param reason 可选降级原因。
     @return 新事实数。
     """
-    count = insert_candidates(con, job["pid"], job["id"], candidates, origin, now)
+    count = insert_candidates(con, config, job["pid"], job["id"], candidates, origin, now)
     con.execute("UPDATE distill_jobs SET state=?,reason=?,finished_at=? WHERE id=?",
                 ("fallback" if reason else "done", reason, now, job["id"]))
     con.execute("""
@@ -338,7 +339,7 @@ def execute_job(con, config: Config, job, adapter, external_allowed: bool, budge
                         and (not changed or project_eligible(current, job))):
                     response = RuleOnlyDistiller().generate(packet, current.limits)
                     candidates = validate_candidates(response.payload, packet, external=False)
-                created = commit_result(con, job, candidates, origin, finished, reason)
+                created = commit_result(con, current or config, job, candidates, origin, finished, reason)
                 if origin != "rule_only" and slots["fallback"] and model == slots["primary"]:
                     budget.clear_fallback("distill")
     except sqlite3.Error:

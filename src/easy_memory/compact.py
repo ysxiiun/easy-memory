@@ -16,11 +16,12 @@ from posixpath import normpath
 from urllib.parse import unquote, unquote_plus, urlparse
 
 from .briefs import (
-    BriefInput, active_projects, clip_section, collect_inputs, fit_global, local_brief, profile_rows, project_projection,
+    BriefInput, active_projects, clear_empty_briefs, clip_section, collect_inputs, fit_global, local_brief, profile_rows,
+    project_projection,
 )
 from .budget import BudgetManager, recover_interrupted_calls
 from .config import Config, _case_insensitive, _same_directory, load_config, normalize_project_name
-from .database import bump_revision, invalidate_briefs, transaction
+from .database import bump_revision, mark_global_pending, transaction
 from .diagnostics import compact_sync_error
 from .distill import _provider_config_reason
 from .distillers import make_distiller
@@ -40,7 +41,7 @@ from .util import canonical_json, conservative_units, digest, now_ms
 from .validation import EMPTY_SECTION, PROJECT_SECTIONS, filtered_error_code, local_path, validate_compact_result
 
 RESPONSE_BYTES = 16000
-FORMAL = {"count", "interval", "force", "project_refresh"}
+FORMAL = {"count", "interval", "force", "initial", "daily"}
 FACT_ID = re.compile(r"(?<![A-Za-z0-9_])f_[0-9a-f]{32}(?![A-Za-z0-9_])")
 SOURCE_ID_RUN = re.compile(r"[A-Za-z0-9_.:-]+")
 SOURCE_ID_SEPARATOR = re.compile(r"[.:]")
@@ -401,10 +402,10 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
     proofs = (proof for p in scopes.values() for group in p.evidence.values() for proof in group)
     identities = _identity_pattern(con, proofs, config)
     qualified = {pid: _eligible(p, config, identities, unavailable) for pid, p in scopes.items()}
+    reusable = {p.pid: p.body for p in projects if p.formal and p.matches_input and len(qualified[p.pid]) == len(p.facts)}
     checked_texts = {f["body"] for facts in qualified.values() for f in facts}
-    for p in projects:
-        if p.body is not None and qualified[p.pid] and len(qualified[p.pid]) == len(p.facts) and p.stored["mode"] != "provisional":
-            checked_texts.update(p.body.values())
+    for body in reusable.values():
+        checked_texts.update(body.values())
     if projects:
         checked_texts.add(EMPTY_SECTION)
     blocked_texts = _source_identity_hits(con, checked_texts)
@@ -429,8 +430,8 @@ def _build_packet(con, item: BriefInput, projects: list[BriefInput], provider, c
     materials = {}
     for p, allowed in children:
         root = Path(p.project["root"])
-        full = p.body
-        if (full is None or p.stored["mode"] == "provisional" or len(allowed) != len(p.facts)
+        full = reusable.get(p.pid)
+        if full is not None and (len(allowed) != len(p.facts)
                 or any(full[key] in blocked_texts or _outgoing_text(full[key], config, root, identities) != full[key]
                        for key in PROJECT_SECTIONS)):
             full = None
@@ -546,7 +547,7 @@ def _same_config(config: Config) -> bool:
 def _store(con, item: BriefInput, result: CompactResult, mode: str, now: int, provider: str,
            reason: str | None) -> None:
     """
-    将正文与当前输入指纹绑定；正式整理才替换基线并触发全局联动。
+    将整份正文与当前输入绑定；正式整理才替换基线，项目正式正文变化只标记全局待刷新。
 
     @param con 受命令锁保护的当前写事务。
     @param item 淘汰完成后的当前作用域输入。
@@ -558,8 +559,9 @@ def _store(con, item: BriefInput, result: CompactResult, mode: str, now: int, pr
     @return 无。
     """
     formal = mode != "provisional"
-    if formal and item.pid != 1:
-        invalidate_briefs(con, {item.pid}, pending_global=True)
+    if formal and item.pid != 1 and (not item.formal or canonical_json(item.body) != result.brief_json):
+        mark_global_pending(con)
+
     con.execute("""
         INSERT INTO briefs(project_id,brief_json,source_hash,generated_at,provider,mode,fallback_reason,limited,last_compacted_at)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
@@ -571,6 +573,28 @@ def _store(con, item: BriefInput, result: CompactResult, mode: str, now: int, pr
         con.execute("DELETE FROM brief_baseline WHERE project_id=?", (item.pid,))
         con.executemany("INSERT INTO brief_baseline VALUES(?,?)", ((item.pid, f["id"]) for f in item.facts))
     bump_revision(con)
+
+
+def _local_action(item: BriefInput, trigger: str, reason: str | None) -> tuple[str, str | None]:
+    """
+    共用真实执行和预演的本地选择；已有正式正文时不以失败降级覆盖。
+
+    @param item 当前作用域及可服务正文。
+    @param trigger 该作用域的独立调度标签。
+    @param reason 外发受限的实际原因；纯本地整理时为 None。
+    @return 执行动作和需要报告的原因。
+    """
+    if trigger == "empty":
+        return ("clear" if item.stored and (item.stored["brief_json"] is not None or item.pending_global) else "skip"), None
+    if trigger == "not_due":
+        return "skip", None
+    if reason is not None:
+        return ("skip" if item.formal or reason == "candidate_cooldown" else "fallback"), reason
+    if trigger == "changed":
+        return "provisional", None
+    if item.formal and item.stored["mode"] == "external" and trigger != "force":
+        return "skip", "external_preserved"
+    return "local", None
 
 
 def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], trigger: str,
@@ -592,18 +616,20 @@ def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], 
     @throws EmemError 本地整理或适配器配置无法安全处理。
     @throws sqlite3.Error 数据库事务异常，不伪装为成功降级。
     """
-    now = clock()
     if trigger in {"not_due", "empty"}:
-        if trigger == "empty" and item.stored and (item.stored["brief_json"] is not None or item.pending_global):
+        action, _ = _local_action(item, trigger, None)
+        if action == "clear":
             with transaction(con):
-                invalidate_briefs(con, {item.pid})
-                con.execute("UPDATE briefs SET pending_global=0 WHERE project_id=?", (item.pid,))
-                bump_revision(con)
-            detail["action"] = "clear"
+                clear_empty_briefs(con, (item,))
+            detail["action"] = action
         return
 
+    now = clock()
     reason = None
     if trigger in FORMAL and budget.provider != "rule_only":
+        if not _same_config(config):
+            detail["reason"] = "snapshot_changed"
+            return
         if not external_allowed:
             reason = "snapshot_changed"
         else:
@@ -641,11 +667,11 @@ def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], 
                 now = clock()
                 with transaction(con):
                     current = collect_inputs(con, config, now).get(item.pid)
-                    if not _same_config(config) or current is None or current.source_hash != item.source_hash:
+                    if not _same_config(config) or current is None or current.snapshot_hash != item.snapshot_hash:
                         detail["reason"] = "snapshot_changed"
                         return
                     ledger, reason = budget.reserve_compact(item.pid, plan.key, now, plan.units,
-                                                            config.limits.max_output_tokens, model=model)
+                                                            config.limits.max_output_tokens, model=model, force=trigger == "force")
                     if ledger is not None and not index:
                         budget.record_preempted("compact", route)
                 if ledger is None:
@@ -662,15 +688,19 @@ def _process(con, config: Config, item: BriefInput, projects: list[BriefInput], 
                 _commit_request(con, config, item, plan, model, budget, ledger, attempt, adapter, clock, detail)
                 return
 
-    mode = "provisional" if trigger == "changed" else "fallback" if reason else "local"
+    mode, reason = _local_action(item, trigger, reason)
+    if mode == "skip":
+        detail["reason"] = reason
+        return
+
     result = local_brief(item, projects)
-    now = clock()
     with transaction(con):
+        now = clock()
         current = collect_inputs(con, config, now).get(item.pid)
-        if not _same_config(config) or current is None or current.source_hash != item.source_hash:
+        if not _same_config(config) or current is None or current.snapshot_hash != item.snapshot_hash:
             detail["reason"] = "snapshot_changed"
             return
-        _store(con, item, replace(result, limited=result.limited or detail["limited"]), mode, now, "rule_only", reason)
+        _store(con, current, replace(result, limited=result.limited or detail["limited"]), mode, now, "rule_only", reason)
 
     detail.update(action=mode, reason=reason, limited=result.limited or detail["limited"])
 
@@ -727,22 +757,26 @@ def _commit_request(con, config: Config, item: BriefInput, plan: RequestPlan, mo
     ended_at, usage = attempt.ended_at, attempt.usage
     filtered = detail["filtered_reasons"]
     source_changed = bool(attempt.sent and _unverified(plan, adapter, config, ended_at, set()))
-    finished_at = max(ended_at, clock())
-
     settlement_reason = reason
     try:
         with transaction(con):
+            finished_at = max(ended_at, clock())
             current = collect_inputs(con, config, finished_at)
             fresh = current.get(item.pid)
             changed = (reason == "snapshot_changed" or source_changed or not _same_config(config)
-                       or fresh is None or fresh.source_hash != item.source_hash)
+                       or fresh is None or fresh.snapshot_hash != item.snapshot_hash)
             settlement_reason = reason or ("snapshot_changed" if changed else None)
             if changed:
                 budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason, filtered))
                 detail["reason"] = "snapshot_changed"
                 return
 
-            projects = active_projects(current)
+            if result is None and fresh.formal:
+                budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason, filtered))
+                detail["reason"] = reason
+                return
+
+            projects = active_projects(current) if item.pid == 1 else []
             if result is None:
                 result = local_brief(fresh, projects)
             elif item.pid == 1:
@@ -754,7 +788,8 @@ def _commit_request(con, config: Config, item: BriefInput, plan: RequestPlan, mo
             budget.settle_entry(ledger, ended_at, usage, filtered_error_code(settlement_reason, filtered))
             if result.retirements:
                 apply_retirements(con, fresh.pid, result.retirements, finished_at)
-                fresh = collect_inputs(con, config, finished_at)[item.pid]
+                # 正文由淘汰前的证据生成；正式基线仍以淘汰后的有效事实为准。
+                fresh = replace(collect_inputs(con, config, finished_at)[item.pid], source_hash=item.source_hash)
             mode = "fallback" if reason else "external"
             limited = plan.limited or result.limited
             _store(con, fresh, replace(result, limited=limited), mode, finished_at, "rule_only" if reason else budget.provider, reason)
@@ -838,20 +873,17 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
             pids = [] if selected == 1 else [selected]
         if 1 in current:
             pids.append(1)
-        changed_project = refreshed_project = False
+        project_may_change = False
 
         for pid in pids:
             item = current[pid]
             projects = active_projects(current) if pid == 1 else []
-            linked = pid == 1 and (item.pending_global or refreshed_project)
-            only_link = pid == 1 and selected not in {None, 1}
-            if only_link and not (linked or changed_project):
-                continue
-
-            has_input = bool(item.facts or projects)
-            trigger = ("empty" if not has_input else "project_refresh" if linked else
-                       "force" if force and not only_link else (None if only_link else item.due(now))
-                       or ("changed" if item.body is None else "not_due"))
+            if pid == 1:
+                scope_force = force and selected in {None, 1}
+                trigger = item.global_trigger(config, now, force=scope_force, project_may_change=project_may_change)
+            else:
+                trigger = ("empty" if not item.has_input else "force" if force else item.due(now)
+                           or ("changed" if item.body is None else "not_due"))
             detail = {"scope": "global" if pid == 1 else "project", "project": item.key, "project_name": item.name,
                       "active_facts": len(item.facts), "new_active": len(item.new), "trigger": trigger,
                       "action": "skip", "provider_calls": 0, "retired": 0, "limited": False, "reason": None}
@@ -861,9 +893,10 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
             data["due"] += int(formal)
 
             if dry_run:
-                action = "local" if formal else "provisional" if trigger == "changed" else "skip"
+                reason = None
                 units = maximum = 0
-                if formal and provider.name != "rule_only":
+                external = formal and provider.name != "rule_only"
+                if external:
                     reason = _provider_config_reason(provider) if external_allowed else "snapshot_changed"
                     if reason is None and route.circuit["open"]:
                         reason = "circuit_open"
@@ -872,18 +905,17 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
                         units, maximum = plan.units, plan.packet.max_retirements
                         reason = plan.reason
                         if reason is None and not v1:
-                            reason = budget.compact_replay_blocker(pid, plan.key, model=route.model)
+                            reason = budget.compact_blocker(pid, plan.key, now, model=route.model, force=trigger == "force")
                         if reason is None:
                             reason = budget.preview_reservation(data["budget"], planned, units, config.limits.max_output_tokens)
                         detail["limited"] = plan.limited
-                    action = "fallback" if reason else "external"
-                    detail["reason"] = reason
-                    if pid == 1 and (changed_project or any(p.body is None for p in projects)):
-                        data["estimate_is_exact"] = False
-                detail.update(planned_action=action, estimated_input_units=units, max_retirements=maximum)
-                if pid != 1:
-                    changed_project |= action != "skip"
-                    refreshed_project |= formal
+                action, reason = ("external", None) if external and reason is None else _local_action(item, trigger, reason)
+                detail.update(planned_action=action, estimated_input_units=units, max_retirements=maximum, reason=reason)
+                if pid == 1 and formal and project_may_change:
+                    data["estimate_is_exact"] = False
+                elif pid != 1:
+                    project_may_change |= action == "external" or (action in {"local", "fallback"}
+                        and (not item.formal or local_brief(item, []).brief_json != canonical_json(item.body)))
             else:
                 _process(con, config, item, projects, trigger, budget, adapter, clock, external_allowed, detail)
                 action = detail["action"]
@@ -891,9 +923,7 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
                 data["refreshed"] += int(action in {"local", "external", "fallback"})
                 data["provisional"] += int(action == "provisional")
                 data["fallback"] += int(action == "fallback")
-                if pid != 1 and action in {"local", "fallback", "external", "provisional", "clear"}:
-                    refreshed_project |= action in {"local", "fallback", "external"}
-                    changed_project = True
+                if pid != 1 and (action != "skip" or detail["reason"] == "snapshot_changed"):
                     current = collect_inputs(con, config, clock())
 
             if detail["reason"]:
@@ -914,13 +944,16 @@ def compact(con, config: Config, now: int, *, selected: int | None = None, dry_r
     except (EmemError, sqlite3.Error) as exc:
         if isinstance(exc, EmemError) and not data["items"]:
             raise
+        code, details = (exc.code, exc.details) if isinstance(exc, EmemError) else ("E_STORAGE", {})
+        if data["items"] and data["items"][-1]["action"] == "skip":
+            data["items"][-1]["reason"] = code
         for detail in data["items"]:
             filtered.update(detail.pop("filtered_reasons", ()))
         data["provider_calls"] = sum(i["provider_calls"] for i in data["items"])
-        data["reasons"] = dict(reasons)
+        data["skipped"] = sum(i["action"] in {"skip", "clear"} for i in data["items"])
+        data["reasons"] = dict(Counter(i["reason"] for i in data["items"] if i["reason"]))
         data["filtered_reasons"] = dict(filtered)
         data["degraded"] = True
-        code, details = (exc.code, exc.details) if isinstance(exc, EmemError) else ("E_STORAGE", {})
         raise EmemError(code, **details, compact=fit_report(data)) from None
     finally:
         if dry_run:

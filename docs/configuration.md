@@ -7,7 +7,7 @@
 - `source.adapter = "t3_sqlite"` 是本期唯一内置来源。默认库路径 `~/.t3/userdata/statev2.sqlite`，默认本机根为 `~`。设置 `source.local_roots` 以只允许选定的本机目录；无法确认根目录、路径越界或远端导入的会话不会进入采集。
 - `source.ignore_projects` 中，`id:` 精确匹配来源 ID，`path:` 匹配本机路径或路径 glob。`name:` 与裸值按名称匹配时，也会折叠多余空白、将换行转为空格，并按最多 256 个 UTF-8 字节的展示名规范化后比较；裸值还可精确匹配 ID。这是防止隐私漏拦的保守规则：若要区分只差空白数量或具有相同超长前缀的项目，请使用 `id:` 或 `path:`。保存配置后，无需重扫即可阻止项目查询及外发，引用它的旧全局简报也不再返回。受管文件在下次 `render` 或 `sync` 时清理；通过 `brief` 查询当前有效正文，不直接读取旧文件。
 - 稳定观察默认至少两次；`idle_seconds=1200`、`overlap_seconds=7200`、`reconcile_seconds=86400`。`schedule.interval_seconds=300` 是 LaunchAgent 同步周期，也是超时计算的基准。调整后如需让已启用的 LaunchAgent 使用新周期，须重新生成并由用户手动重新装载。
-- `general.timezone` 可设 `"local"` 或可用的 IANA 时区，例如 `"UTC"`；查询用 ISO 8601 带时区、当地 `YYYY-MM-DD` 或 `--since 7d`，预算按此时区的自然日及自然月计量。
+- `general.timezone` 可设 `"local"` 或可用的 IANA 时区，例如 `"UTC"`；查询用 ISO 8601 带时区、当地 `YYYY-MM-DD` 或 `--since 7d`，预算按此时区的自然日及自然月计量；全局简报正常整理也按此时区跨日判断，而不是等待 24 小时。
 
 ## 蒸馏器与外发
 
@@ -51,7 +51,7 @@ output_limit_field = "max_tokens"
 
 Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 可配置为 1–20，单条清洗后事实正文最多 1,200 个 UTF-8 字节。外发摘录仍最多 1,024 字节，本地规则使用完整清洁摘录。Stage 2 按实际请求字节装入安全事实、长期画像和匿名项目投影，不受 Stage 1 的条数约束。项目四栏 20,000 字节、全局正文 10,000 字节是存储上限，不等于供应商的输出 token 限额。`compact --dry-run` 只按快照估算，不重读来源、不预占也不发请求。
 
-外部调用默认 `max_input_tokens = 48000`、`max_output_tokens = 8192`、`max_response_bytes = 262144`。已有 TOML 如果明确设置了 `12000` / `2048`，升级后仍使用原值；只有新初始化或缺失的键才采用新默认值。调用前按实际序列化请求的 UTF-8 字节保守计算输入，按输出上限预占。日、月限额按已结算实际用量与在途或未知计费的预占计算余额；若本次预占超过任一剩余额度，则以 `budget_exhausted` 降级为本地规则。
+外部调用默认 `max_input_tokens = 48000`、`max_output_tokens = 8192`、`max_response_bytes = 262144`。已有 TOML 如果明确设置了 `12000` / `2048`，升级后仍使用原值；只有新初始化或缺失的键才采用新默认值。调用前按实际序列化请求的 UTF-8 字节保守计算输入，按输出上限预占。日、月限额按已结算实际用量与在途或未知计费的预占计算余额；若本次预占超过任一剩余额度，则返回 `budget_exhausted`；Stage 2 有可用正式正文时跳过，否则使用本地规则。
 
 两个阶段和全部模型共用日月额度；故障序列只在相同供应商、相同模型的调用之间共享。供应商能确认的用量按实际值结算，即使发现来源或授权变化，也保留账目、不提交过期正文。实际 token 高于预占时全量入账，`overrun_calls` 仅作观测。在途预占阻断所有模型对同一任务、重叠证据或同一整理输入的重发；中断后未知计费只阻断同一供应商和模型，仍全额消耗预算。备选或新模型重发须独立通过额度和安全复核，可能发生两笔费用。`--force` 不能绕过这些限制；真实账单以供应商为准。
 
@@ -63,4 +63,4 @@ Stage 1 单次蒸馏默认最多 12 条证据、12 条候选；`max_candidates` 
 
 重置只让结束时间（无结束时间时为开始时间）不晚于水位的历史故障退出连续计数；新故障仍按 `failure_threshold` 重新累计。命令清除已有 `sync_error`，不更新上次采集、同步完成或进度时间，也不改账本、日月预算、重发限制、事实或简报，不迁移数据库，不调用模型。回执含 `provider`、`stages`、`reset_models`、`cleared_fallbacks` 和带展示时区的 `reset_at`。随后用 `emem --json status` 核验本地状态；其他阶段告警或陈旧心跳仍可能保留，重置不代表真实调用已恢复。
 
-账本用 `FILTERED:键=数量` 记录逐条过滤或裁剪，用 `E_CANDIDATE_INVALID:子原因` 记录整份候选失败；两者都不计入供应商故障，也不触发切换。`emem budget` 显示用量、预占、未知计费和余额；`emem --json status` 显示 `models`、`model_fallbacks` 和 `health_warning`，`brief` 也持续提示阶段降级。`emem doctor` 只做静态检查。安全降级成功时 CLI 仍退出 `0`；`reasons` 反映任务级原因，`filtered_reasons` 单独统计过滤和裁剪。
+账本用 `FILTERED:键=数量` 记录逐条过滤或裁剪，用 `E_CANDIDATE_INVALID:子原因` 记录整份候选失败；两者都不计入供应商故障，也不触发切换。Stage 2 同一作用域、同一输入在 `cooldown_seconds` 窗口内连续两次整份候选无效时，从第二次失败结束起暂停重发，回执为 `candidate_cooldown`，不预占或发请求。窗口届满、输入改变、非候选失败或成功记录都会中断该限制；显式 `--force` 也可跳过本项冷却，但不能跳过供应商熔断或重放限制。`emem budget` 显示用量、预占、未知计费和余额；`emem --json status` 显示 `models`、`model_fallbacks` 和 `health_warning`，`brief` 也持续提示阶段降级。`emem doctor` 只做静态检查。安全降级成功时 CLI 仍退出 `0`；`reasons` 反映任务级原因，`filtered_reasons` 单独统计过滤和裁剪。

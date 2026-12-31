@@ -7,7 +7,10 @@
 
 from unittest.mock import patch
 
+from easy_memory.briefs import collect_inputs
+from easy_memory.compact import compact
 from easy_memory.distill import distill
+from easy_memory.render import render_all
 from easy_memory.errors import EmemError
 from easy_memory.scan import scan
 from easy_memory.sources.t3_sqlite import T3SQLiteAdapter
@@ -119,6 +122,224 @@ class ScanTest(IsolatedTest):
         fixture.update("aa", at=AT + 30, deleted=True)
         scan(con, config, AT + 1_301_000)
         self.assertEqual(self.ws.query("SELECT count(*) FROM source_events WHERE message_id='aa:user' AND current=1"), [(0,)])
+
+    def test_transient_session_state_preserves_formal_briefs_but_edit_revokes_them(self):
+        """
+        追加未蒸馏消息和切换忙闲不抖动指纹；编辑直接证据立即在库内失效。
+
+        @return 无。
+        """
+        from tests.support import file_stamp
+
+        cfg, con = self.memory()
+        source = self.source()
+        source.thread("stable", text="发布前必须复核已确认规则。")
+        at = AT + 1_300_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        distill(con, cfg, at + 2, clock=lambda: at + 2)
+        compact(con, cfg, at + 3, force=True, clock=lambda: at + 3)
+        render_all(con, cfg, at + 3)
+        paths = sorted(cfg.home.glob("views/**/BRIEF.md"))
+        self.assertEqual(len(paths), 2)
+        before_files = [file_stamp(path) for path in paths]
+        before_hashes = [item.source_hash for item in collect_inputs(con, cfg, at + 3).values()]
+        before_db = self.ws.query("SELECT * FROM briefs ORDER BY project_id")
+        revision = self.ws.query("SELECT * FROM view_state")
+
+        source.add_run("stable", ordinal=2, at=AT + 10, text="尚未蒸馏的合成补充。", status="running")
+        source.update("stable", at=AT + 10)
+        before = self.ws.snapshot()
+        scan(con, cfg, at + 4, dry_run=True)
+        self.assertEqual(self.ws.snapshot(), before)
+        scan(con, cfg, at + 4)
+        self.assertEqual(self.ws.query("SELECT state FROM sessions"), [("busy",)])
+        source.con.execute("UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=? WHERE ordinal=2",
+                           (t3_time(AT + 11),))
+        source.update("stable", at=AT + 11)
+        scan(con, cfg, at + 5)
+        self.assertEqual(self.ws.query("SELECT state FROM sessions"), [("watch",)])
+        self.assertEqual([item.source_hash for item in collect_inputs(con, cfg, at + 5).values()], before_hashes)
+        self.assertEqual(self.ws.query("SELECT * FROM briefs ORDER BY project_id"), before_db)
+        self.assertEqual(self.ws.query("SELECT * FROM view_state"), revision)
+        self.assertEqual([file_stamp(path) for path in paths], before_files)
+
+        source.update("stable", at=AT + 12, text="发布前必须修改直接证据。")
+        scan(con, cfg, at + 6)
+        self.assertEqual(self.ws.query("SELECT status FROM facts"), [("revoked",)])
+        self.assertEqual(self.ws.query("SELECT brief_json FROM briefs ORDER BY project_id"), [(None,), (None,)])
+        self.assertEqual([file_stamp(path) for path in paths], before_files)
+        render_all(con, cfg, at + 6)
+        self.assertFalse(any(path.exists() for path in paths))
+
+    def test_scan_keeps_safe_global_brief_after_exclusion_is_persisted(self):
+        """
+        先安全重建再真实扫描；有事实的排除项与空项目禁用、移除均不误伤全局。
+
+        @return 无。
+        """
+        from tests.support import file_stamp
+
+        cfg, con = self.memory()
+        source = self.source()
+        for name in ("hidden-profile", "unused-project", "vanishing-project"):
+            root = self.ws.project / name
+            root.mkdir()
+            source.add_project(name, root, "合成 " + name)
+        marker = "我偏好使用专用合成设备。"
+        source.thread("hidden-portrait", project="hidden-profile", text=marker)
+        source.thread("visible-fact", text="发布前必须复核这份公开规则。")
+        at = AT + 1_300_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        self.assertEqual(distill(con, cfg, at + 2, clock=lambda: at + 2)["facts_created"], 2)
+        compact(con, cfg, at + 3, force=True, clock=lambda: at + 3)
+        self.assertIn(marker, self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")[0][0])
+
+        cfg = self.ws.configure(source={"ignore_projects": ["id:hidden-profile"]})
+        secured = compact(con, cfg, at + 4, selected=1, force=True, clock=lambda: at + 4)
+        self.assertEqual(secured["refreshed"], 1)
+        render_all(con, cfg, at + 4)
+        sql = "SELECT * FROM briefs WHERE project_id=1"
+        saved = self.ws.query(sql)
+        target = cfg.home / "views/global/BRIEF.md"
+        before = file_stamp(target)
+        self.assertNotIn(marker, target.read_text())
+        cfg = self.ws.configure(source={"ignore_projects": ["id:hidden-profile", "id:unused-project"]})
+        source.con.execute("DELETE FROM projection_projects WHERE project_id='vanishing-project'")
+        now = at + 86_400_000
+        scan(con, cfg, now)
+        self.assertEqual(self.ws.query("SELECT external_id,enabled FROM projects WHERE source='t3_sqlite' ORDER BY external_id"),
+                         [("fixture-project", 1), ("hidden-profile", 0), ("unused-project", 0), ("vanishing-project", 0)])
+        self.assertEqual(self.ws.query(sql), saved)
+        cfg = self.ws.configure(source={"ignore_projects": ["id:hidden-profile"]})
+        now += 1
+        scan(con, cfg, now)
+        self.assertEqual(self.ws.query("SELECT enabled FROM projects WHERE external_id='unused-project'"), [(1,)])
+        overall = collect_inputs(con, cfg, now)[1]
+        self.assertTrue(overall.formal)
+        self.assertFalse(overall.global_dirty)
+        result = compact(con, cfg, now, clock=lambda: now)
+        self.assertEqual((result["refreshed"], result["provider_calls"], result["items"][-1]["trigger"]), (0, 0, "not_due"))
+        render_all(con, cfg, now)
+        self.assertEqual(self.ws.query(sql), saved)
+        self.assertEqual(file_stamp(target), before)
+
+    def _assert_global_brief_after_restore(self, *, ageing: str | None = None, keep_hidden: bool = False) -> None:
+        """
+        走真实扫描、整理和渲染，核对恢复后当天的正文及次日实际 HTTP 请求。
+
+        @param ageing 待恢复项目的老化方式；None 表示仍有有效输入。
+        @param keep_hidden 恢复后是否仍排除另一个有有效画像的项目。
+        @return 无。
+        """
+        from easy_memory.database import transaction
+        from easy_memory.facts import add_fact
+        from easy_memory.models import Kind
+        from easy_memory.util import DAY_MS
+        from tests.fixtures.http_stub import HTTPStub
+        from tests.support import file_stamp
+        from tests.test_compact import request_body, valid_response
+
+        cfg, con = self.memory()
+        source = self.source()
+        hidden = ["restore-project", "still-hidden"] if keep_hidden else ["restore-project"]
+        for name in hidden:
+            root = self.ws.project / name
+            root.mkdir()
+            source.add_project(name, root)
+        scan(con, cfg, AT)
+        projects = {row["external_id"]: row for row in con.execute("SELECT * FROM projects WHERE source='t3_sqlite'")}
+        restored = projects["restore-project"]
+        profile = "我偏好使用合成便携设备。"
+        excluded_profile = "我偏好使用另一套合成设备。"
+        with transaction(con):
+            add_fact(con, cfg, projects["fixture-project"], Kind.RULE, "所有项目提交前必须复核。", AT)
+            add_fact(con, cfg, restored, Kind.NOTE if ageing == "window" else Kind.PREFERENCE,
+                     "一次性合成进展。" if ageing == "window" else profile, AT, AT + 300 if ageing == "expiry" else None)
+            if keep_hidden:
+                add_fact(con, cfg, projects["still-hidden"], Kind.PREFERENCE, excluded_profile, AT)
+        first = AT + 1
+        self.assertEqual(compact(con, cfg, first, force=True, clock=lambda: first)["refreshed"], len(hidden) + 2)
+        original = collect_inputs(con, cfg, first)[1].body
+        self.assertIn(restored["project_key"], {row["project"] for row in original["workstreams"]})
+
+        with HTTPStub() as server:
+            server.respond = valid_response
+            distill_options = {"provider": "openai_compatible", "openai_compatible":
+                               {"base_url": server.base, "model": "fixture-model"}}
+            ignore = [f"id:{name}" for name in hidden]
+            cfg = self.ws.configure(distill=distill_options, source={"ignore_projects": ignore})
+            secured_at = AT + (21 * DAY_MS if ageing == "window" else 0) + 1000
+            secured = compact(con, cfg, secured_at, selected=1, force=True, clock=lambda: secured_at)
+            self.assertEqual((secured["refreshed"], secured["provider_calls"]), (1, 1))
+            render_all(con, cfg, secured_at)
+            target = cfg.home / "views/global/BRIEF.md"
+            stamp = file_stamp(target)
+            sql = "SELECT brief_json,generated_at,last_compacted_at,pending_global FROM briefs WHERE project_id=1"
+            saved = self.ws.query(sql)
+            self.assertNotIn(restored["project_key"], saved[0][0])
+            self.assertNotIn(profile, target.read_text())
+            disabled_sql = "SELECT external_id FROM projects WHERE enabled=0 ORDER BY external_id"
+            scan(con, cfg, secured_at + 1)
+            self.assertEqual(self.ws.query(disabled_sql), [(name,) for name in hidden])
+            self.assertEqual(self.ws.query(sql), saved)
+
+            cfg = self.ws.configure(distill=distill_options, source={"ignore_projects": ignore[1:]})
+            today = secured_at + 2
+            scan(con, cfg, today)
+            self.assertEqual(self.ws.query(disabled_sql), [(name,) for name in hidden[1:]])
+            inputs = collect_inputs(con, cfg, today)
+            self.assertEqual(bool(inputs[restored["id"]].facts), ageing is None)
+            self.assertTrue(inputs[1].formal)
+            self.assertEqual((inputs[1].last_compacted_at, inputs[1].global_dirty), (secured_at, ageing is None))
+            report = compact(con, cfg, today, clock=lambda: today)
+            self.assertEqual((report["items"][-1]["trigger"], report["provider_calls"]), ("not_due", 0))
+            render_all(con, cfg, today)
+            self.assertEqual(self.ws.query(sql), saved)
+            self.assertEqual(file_stamp(target), stamp)
+
+            tomorrow = today + DAY_MS
+            scan(con, cfg, tomorrow)
+            report = compact(con, cfg, tomorrow, clock=lambda: tomorrow)
+            render_all(con, cfg, tomorrow)
+            if ageing is None:
+                self.assertEqual((report["items"][-1]["trigger"], report["provider_calls"], len(server.requests)), ("daily", 1, 2))
+                packet = request_body(server.requests[-1][3])
+                self.assertEqual(packet["scope"], "global")
+                self.assertIn(profile, [fact["text"] for fact in packet["facts"]])
+                self.assertEqual(self.ws.query(sql)[0][2], tomorrow)
+            else:
+                self.assertEqual((report["items"][-1]["trigger"], report["provider_calls"], len(server.requests)), ("not_due", 0, 1))
+                self.assertEqual(self.ws.query(sql), saved)
+                self.assertEqual(file_stamp(target), stamp)
+            if keep_hidden:
+                self.assertNotIn(excluded_profile, target.read_text())
+                self.assertNotIn(excluded_profile, server.requests[0][3]["messages"][1]["content"])
+
+    def test_restoring_active_project_keeps_global_brief_until_next_day(self):
+        """
+        恢复有效项目当日保留正文和生成时间，次日只发一次有新材料的全局请求。
+
+        @return 无。
+        """
+        self._assert_global_brief_after_restore()
+
+    def test_restoring_expired_project_does_not_refresh_global_brief(self):
+        """
+        恢复仅有自然到期事实的项目，不改变正式正文或发送重复请求。
+
+        @return 无。
+        """
+        self._assert_global_brief_after_restore(ageing="expiry")
+
+    def test_restoring_project_outside_window_keeps_other_hidden_profile_safe(self):
+        """
+        两个项目都排除后只恢复已跨窗项目，保留安全正文及对另一画像的隔离。
+
+        @return 无。
+        """
+        self._assert_global_brief_after_restore(ageing="window", keep_hidden=True)
 
     def test_pending_outside_overlap_busy_and_policy_change(self):
         """

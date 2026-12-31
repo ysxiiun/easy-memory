@@ -261,7 +261,7 @@ class DatabaseTest(IsolatedTest):
                 self.assertEqual(failure["error"]["code"], "E_BUSY")
                 self.assertEqual(w.call("compact", "--force", expected=5)[0]["error"]["code"], "E_BUSY")
                 self.assertEqual(w.call("brief")[0]["new_active"], 1)
-                self.assertEqual(w.call("compact", "--dry-run")[0]["items"][0]["trigger"], "changed")
+                self.assertEqual(w.call("compact", "--dry-run")[0]["items"][0]["trigger"], "initial")
                 self.assertEqual(w.call("search", "发布")[0]["items"][0]["public_id"], fact)
             finally:
                 holder.communicate(b"release\n", timeout=5)

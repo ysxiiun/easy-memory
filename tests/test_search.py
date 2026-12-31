@@ -84,7 +84,7 @@ class SearchTest(IsolatedTest):
             for kind in (Kind.NOTE, Kind.INCIDENT, Kind.TASK):
                 add_fact(con, cfg, project, kind, f"长期索引 manual {kind}", AT)
                 candidate_fact = CandidateFact(kind, f"长期索引 collected {kind}", (Evidence("e1", "user", excerpt, event),))
-                self.assertEqual(insert_candidates(con, pid, jid, (candidate_fact,), "rule_only", now), 1)
+                self.assertEqual(insert_candidates(con, cfg, pid, jid, (candidate_fact,), "rule_only", now), 1)
             self.assertEqual(expire_facts(con, now + DAY_MS), 0)
         result = search(con, cfg, "长期索引", now + DAY_MS, limit=10)
         self.assertEqual(len(result["items"]), 6)

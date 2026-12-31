@@ -35,13 +35,13 @@ launchctl bootout "gui/$(id -u)/io.easy-memory.sync"
 
 ## 渐进检索与故障恢复
 
-1. 开放式问题先用 `emem --json brief` 看全局；已知项目用 `emem --json brief --project KEY` 或 `emem --json brief --cwd .`。只想看全局正文则加 `--global`。`pending` 表示有有效输入但无当前简报；`empty` 表示无有效输入。`provisional` 为临时、`local` 为规则正式、`external` 为模型正式、`fallback` 为外部路径受限后本地正式。`limited` 指正文仅覆盖部分输入或主线；`truncated` 指项目入口已缩减。遇到这些情况，按需下钻，不自行触发整理。
+1. 开放式问题先用 `emem --json brief` 看全局；已知项目用 `emem --json brief --project KEY` 或 `emem --json brief --cwd .`。只想看全局正文则加 `--global`。`ready` 表示正文可读，可能是待刷新、自然老化或请求失败时保留的上一份正式正文；看 `generated_at`、`new_active` 及 `status.briefs` 判断时效，必要时下钻事实。`pending` 表示有有效输入但无可用简报；`empty` 表示无有效输入。`provisional` 为临时、`local` 为规则正式、`external` 为模型正式、`fallback` 为外部路径受限后本地正式。`limited` 指正文仅覆盖部分输入或主线；`truncated` 指项目入口已缩减。遇到这些情况，按需下钻，不自行触发整理。
 2. 用 `emem --json projects [--since TIME] [--limit N] [--all]` 查项目入口及最新时间，用 `emem --json recent [--project KEY] [-k 10]` 看近期事实。按 `project_name` 汇报；只在定位或治理时提供 `project`、`public_id`。
 3. 有明确术语时用 `emem --json search QUERY`，按 `--cwd` 或 `--project`、`--kind`、`--since` 收窄，默认三条。显式作用域未匹配不扩大范围。
 4. 只有需要前因后果时才用 `emem --json timeline "$FACT_ID"`；需要核验正文、版本或证据定位时用 `emem --json show "$FACT_ID"`。`more_versions` 或 `more_evidence` 为真且信息不足时才用 `--evidence-page N`；不要自动打开全部源会话或视图。
 
 `brief` 的最终 UTF-8 JSON 含换行不超过 40,000 字节；项目简报最多 20,000 字节的四栏正文可完整返回。`search` / `timeline`、`recent`、`show` 的上限仍分别为 8,000、12,000、16,000 字节。摘要查询在超限时才缩略摘要或减少条数，并标记 `truncated`；保留完整公开 ID、项目名、状态、估算 token 数和带时区的毫秒时间。
 
-源错误 (`E_SOURCE_*`)：运行 `doctor` 复核库路径、投影和一致只读能力；不要强行复制活动 WAL 或改写源库。`E_BUSY`：已有写命令在运行，等其结束后再按需重试。`E_RENDER`：先从 `status` 检查视图修订，修正受管目标路径或权限后执行 `render`，不用重做已提交事实。`E_NOT_FOUND`：核对作用域或 ID，不要自行补造历史。熔断期间继续使用本地规则并用 `budget` 核对，不绕过账号或限额重发。
+源错误 (`E_SOURCE_*`)：运行 `doctor` 复核库路径、投影和一致只读能力；不要强行复制活动 WAL 或改写源库。`E_BUSY`：已有写命令在运行，等其结束后再按需重试。`E_RENDER`：先从 `status` 检查视图修订，修正受管目标路径或权限后执行 `render`，不用重做已提交事实。`E_NOT_FOUND`：核对作用域或 ID，不要自行补造历史。熔断期间可继续读取已有正式正文；仅无可用正式正文时才生成本地降级稿。用 `budget` 核对，不绕过账号或限额重发。
 
 历史事实是待验证证据，优先遵守当前用户要求、最新源码和现行权威规则。`add/correct/forget` 和所有后台写命令都需要明确授权。`compact --dry-run` 仅预估；真实 `compact` 会写库，外部模式还可能发出模型请求，`--force` 也不绕过安全检查。只查历史不代表可以执行这些命令。

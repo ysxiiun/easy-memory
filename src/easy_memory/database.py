@@ -151,25 +151,31 @@ def bump_revision(con: sqlite3.Connection) -> None:
     con.execute("UPDATE view_state SET revision=revision+1 WHERE id=1")
 
 
-def invalidate_briefs(con: sqlite3.Connection, project_ids: set[int], *, pending_global: bool = False,
-                      include_global: bool = True) -> None:
+def mark_global_pending(con: sqlite3.Connection) -> None:
     """
-    清空受影响的正文而保留正式基线，调用方在同一事务同步视图修订。
+    持久记录全局待刷新，不影响现有正文、基线及正式时间。
 
-    @param con 当前 v2 写事务。
+    @param con 基础变更所在的写事务。
+    @return 无。
+    """
+    con.execute("""
+        INSERT INTO briefs(project_id,pending_global) VALUES(1,1)
+        ON CONFLICT(project_id) DO UPDATE SET pending_global=1 WHERE briefs.pending_global=0
+        """)
+
+
+def invalidate_briefs(con: sqlite3.Connection, project_ids: set[int], *, include_global: bool = True) -> None:
+    """
+    仅为显式治理或零输入清空正文；保留正式基线和时间，由调用方同步视图修订。
+
+    @param con 当前写事务。
     @param project_ids 受影响的内部项目 ID 集合。
-    @param pending_global 是否为正式项目刷新，须持久标记全局联动。
-    @param include_global 是否连带清空全局正文；已逐一核对依赖时可关闭。
+    @param include_global 是否连带清空全局；项目输入归零并不自动使全局失效。
     @return 无。
     """
     if not project_ids:
         return
-    if pending_global:
-        con.execute("""
-            INSERT INTO briefs(project_id,pending_global) VALUES(1,1)
-            ON CONFLICT(project_id) DO UPDATE SET pending_global=1
-            """)
-    scopes = project_ids | {1} if include_global or pending_global else project_ids
+    scopes = project_ids | {1} if include_global else project_ids
     con.executemany("""
         UPDATE briefs SET brief_json=NULL, source_hash=NULL, generated_at=NULL, provider=NULL,
           mode=NULL, fallback_reason=NULL, limited=0 WHERE project_id=? AND brief_json IS NOT NULL

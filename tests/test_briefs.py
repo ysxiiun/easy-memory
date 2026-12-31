@@ -91,14 +91,14 @@ class BriefTest(IsolatedTest):
         with HTTPStub() as server:
             cfg = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible":
                                     {"base_url": server.base, "model": "fixture-model"}})
-            for i, (mode, response) in enumerate((("external", valid_response),
-                                                   ("fallback", lambda _: completion({"unexpected": True})))):
+            for i, response in enumerate((valid_response, lambda _: completion({"unexpected": True}))):
                 server.respond = response
                 now = at + 4 + i
                 report = compact(con, cfg, now, selected=1, force=True, clock=lambda: now)
-                self.assertEqual(report["provider_calls"], 1)
+                self.assertEqual((report["provider_calls"], report["fallback"], report["items"][0]["action"]),
+                                 (1, 0, "skip" if i else "external"))
                 body, actual = self.ws.query(sql)[0]
-                self.assertEqual((json.loads(body)["preferences"].splitlines(), actual), ([personal, shared], mode))
+                self.assertEqual((json.loads(body)["preferences"].splitlines(), actual), ([personal, shared], "external"))
                 req = request_body(server.requests[-1][3])
                 self.assertEqual([f["text"] for f in req["facts"]], [personal, shared])
                 self.assertIn(local, req["projects"][0]["brief"]["architecture"])
@@ -369,6 +369,51 @@ class BriefTest(IsolatedTest):
         prefix = [p["project"] for p in smallest["brief"]["workstreams"]]
         self.assertEqual(prefix, keys[:len(prefix)])
 
+    def test_project_rename_reapplies_display_budget_without_replacing_global_body(self):
+        """
+        项目改名后展示对象单独超预算，读取整条删减而不改变正式 SQLite 正文。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        root = self.ws.project
+        names = {}
+        for i in range(64):
+            name = '"' * 256 if i < 63 else "待改名项目"
+            pid = register_project(con, ProjectRef("manual", f"rename-{i}", name, root))
+            row = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            names[row["project_key"]] = name
+            add_fact(con, cfg, row, Kind.NOTE, "合成进展。", AT)
+        compact(con, cfg, AT, selected=1, force=True, clock=lambda: AT)
+        keys = list(names)
+        body = {"preferences": "", "workstreams": [{"project": key, "summary": "进展。"} for key in keys]}
+        size = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+        shown = [{**row, "project_name": names[row["project"]]} for row in body["workstreams"]]
+        padding = 37_900 - size({**body, "workstreams": shown})
+        self.assertGreater(padding, 0)
+        self.assertLessEqual(padding, 3_198)
+        whole, remainder = divmod(padding, 3)
+        body["preferences"] = "稳" * whole + "x" * remainder
+        self.assertLessEqual(size(body), 10_000)
+        con.execute("UPDATE briefs SET brief_json=?,limited=0 WHERE project_id=1", (canonical_json(body),))
+        saved = self.ws.query("SELECT * FROM briefs WHERE project_id=1")
+        args = build_parser().parse_args(["brief", "--global"])
+        before = dispatch(args, cfg.home, AT)
+        self.assertEqual((size(before["brief"]), len(before["brief"]["workstreams"]), before["limited"]), (37_900, 64, False))
+
+        register_project(con, ProjectRef("manual", "rename-63", '"' * 256, root), config=cfg)
+        shown[-1]["project_name"] = '"' * 256
+        untrimmed = size({**body, "workstreams": shown})
+        self.assertTrue(38_000 < untrimmed < 39_000)
+        after = dispatch(args, cfg.home, AT + 1)
+        self.assertEqual((after["state"], after["generated_at"], after["limited"]), ("ready", before["generated_at"], True))
+        self.assertEqual([row["project"] for row in after["brief"]["workstreams"]], keys[:-1])
+        self.assertLessEqual(size(after["brief"]), 38_000)
+        self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=1"), saved)
+        self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+
     def test_display_budget_removes_whole_cold_rows_and_preserves_names(self):
         """
         规范全局正文可容纳全部短摘要，但转义后的本地全名受单独的展示预算约束。
@@ -459,9 +504,9 @@ class BriefTest(IsolatedTest):
             self.assertEqual("OPS-510" in brief["deliverables"], elapsed == 40)
         self.assertEqual(self.ws.query("SELECT count(*) FROM facts WHERE status='active'"), [(6,)])
 
-    def test_v031_ac17_window_and_policy_invalidate_read_only_then_refresh_locally(self):
+    def test_window_and_legacy_hash_keep_formal_body_except_empty_scope(self):
         """
-        跨窗拒绝旧缓存，下一轮仅临时重建或清空并清理受管文件，无新增不计费。
+        部分跨窗与指纹升级不降级，完整跨窗只清理归零作用域的正文和文件。
 
         @return 无。
         """
@@ -488,13 +533,18 @@ class BriefTest(IsolatedTest):
                                     {"base_url": server.base, "model": "fixture-model"}})
             now = before + 1
             snapshot = self.ws.snapshot()
-            for p, state in ((lasting, "pending"), (rolling, "empty")):
+            for p, state in ((lasting, "ready"), (rolling, "empty")):
                 args = build_parser().parse_args(["brief", "--project", p["project_key"]])
                 result = dispatch(args, cfg.home, now)
-                self.assertEqual((result["state"], result["brief"]), (state, None))
+                self.assertEqual(result["state"], state)
+                if p == lasting:
+                    self.assertEqual((result["active_facts"], result["mode"]), (1, "local"))
+                    self.assertIn("一次性记录 0", result["brief"]["position"])
+                else:
+                    self.assertIsNone(result["brief"])
             self.assertEqual(self.ws.snapshot(), snapshot)
             compact_result = compact(con, cfg, now, clock=lambda: now)
-            self.assertEqual((compact_result["provider_calls"], compact_result["provisional"]), (0, 2))
+            self.assertEqual((compact_result["provider_calls"], compact_result["provisional"]), (0, 0))
             self.assertEqual(self.ws.query("SELECT brief_json FROM briefs WHERE project_id=?", (rolling["id"],)), [(None,)])
             self.assertGreaterEqual(render_all(con, cfg, now)["removed"], 1)
             self.assertFalse(path.exists())
@@ -502,6 +552,113 @@ class BriefTest(IsolatedTest):
             self.assertEqual((quiet["provider_calls"], quiet["provisional"], quiet["refreshed"]), (0, 0, 0))
             self.assertEqual(server.requests, [])
             self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
+
+    def test_legacy_global_fingerprint_distinguishes_cropping_from_scope_change(self):
+        """
+        按 v0.3.2 协议造正式正文，区分纯升级、恢复可见与隐藏已裁主线。
+
+        @return 无。
+        """
+        from easy_memory.briefs import collect_inputs
+        from easy_memory.util import digest
+
+        cfg, con = self.memory()
+        children = []
+        for name, occurred_at in (("legacy-head", AT + 1), ("legacy-tail", AT)):
+            pid = register_project(con, ProjectRef("manual", name, name, self.ws.project))
+            project = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            add_fact(con, cfg, project, Kind.NOTE, "旧版合成进展。", occurred_at)
+            state = con.execute("""
+                SELECT f.id,f.digest,f.kind,f.origin,f.valid_from,f.valid_to,f.expires_at,f.occurred_at,f.recorded_at,0,
+                       e.id,e.content_hash
+                FROM facts f JOIN fact_evidence fe ON f.id=fe.fact_id JOIN source_events e ON e.id=fe.event_id
+                WHERE f.project_id=?
+                """, (pid,)).fetchone()
+            # 旧版将无会话的清洁人工证据计为非 ready，且此夹具没有项目简报。
+            proof = (*state[-2:], "manual", 1, 0, False, None, None, None, None, True, 0, 0)
+            fingerprint = digest([2, "dualtrack-v3", tuple(project), [(state[:-2], [proof])]])
+            children.append((project["project_key"], fingerprint, digest(None)))
+
+        global_project = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        global_hash = digest([2, "dualtrack-v3", tuple(global_project), []])
+        brief = {"preferences": "", "workstreams": [{"project": children[0][0], "summary": "旧版合成进展。"}]}
+        for prior, visible, limited, dirty in (
+                (1, 1, False, False), (1, 2, False, True),
+                (1, 1, True, False), (1, 2, True, True),
+                (2, 2, True, False), (2, 1, True, True)):
+            with self.subTest(prior=prior, visible=visible, limited=limited):
+                old = digest([global_hash, children[:prior]])
+                con.execute("""
+                    INSERT OR REPLACE INTO briefs(project_id,brief_json,source_hash,generated_at,provider,mode,limited,last_compacted_at)
+                    VALUES(1,?,?,?,'rule_only','local',?,?)
+                    """, (canonical_json(brief), old, AT + 2, limited, AT + 2))
+                cfg = self.ws.configure(source={"ignore_projects": ["id:legacy-tail"] if visible == 1 else []})
+                now = AT + DAY_MS
+                actual = collect_inputs(con, cfg, now)[1]
+                self.assertEqual(actual.body, brief)
+                self.assertFalse(actual.matches_input)
+                self.assertEqual(actual.global_dirty, dirty)
+                self.assertEqual(actual.global_trigger(cfg, now), "daily" if dirty else "not_due")
+
+    def test_hidden_profile_without_workstream_requires_safe_rebuild(self):
+        """
+        隐藏已参与画像但未列为主线的项目时立即拒读；安全重建后新范围持续可读。
+
+        @return 无。
+        """
+        from easy_memory.compact import compact
+
+        cfg, con = self.memory()
+        visible, hidden = [register_project(con, ProjectRef("manual", name, name, self.ws.project))
+                           for name in ("visible-profile", "hidden-profile")]
+        p, q = [con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone() for pid in (visible, hidden)]
+        add_fact(con, cfg, p, Kind.PREFERENCE, "习惯查看简洁验收结果。", AT)
+        marker = "长期使用合成设备。"
+        add_fact(con, cfg, q, Kind.PREFERENCE, marker, AT)
+        parser = build_parser()
+        args = parser.parse_args(["brief", "--global"])
+
+        def omit_hidden(payload):
+            """
+            保留画像，但不输出隐藏项目的主线。
+
+            @param payload 真实 loopback 收到的请求。
+            @return 合成候选和可信用量。
+            """
+            result = candidate(request_body(payload))
+            result["brief"]["workstreams"] = [entry for entry in result["brief"]["workstreams"]
+                                                if entry["project"] == p["project_key"]]
+            return completion(result)
+
+        with HTTPStub() as server:
+            server.respond = omit_hidden
+            options = {"provider": "openai_compatible", "openai_compatible": {"base_url": server.base, "model": "fixture-model"}}
+            cfg = self.ws.configure(distill=options)
+            compact(con, cfg, AT, selected=1, clock=lambda: AT)
+            prior = dispatch(args, cfg.home, AT)["brief"]
+            self.assertIn(marker, prior["preferences"])
+            self.assertEqual([entry["project"] for entry in prior["workstreams"]], [p["project_key"]])
+            render_all(con, cfg, AT)
+
+            cfg = self.ws.configure(distill=options, source={"ignore_projects": ["id:hidden-profile"]})
+            before = self.ws.snapshot()
+            blocked = dispatch(args, cfg.home, AT + 1)
+            self.assertEqual((blocked["state"], blocked["brief"]), ("pending", None))
+            status = dispatch(parser.parse_args(["status"]), cfg.home, AT + 1)["briefs"]
+            self.assertEqual((status["global_pending"], status["global_due"]), (True, False))
+            self.assertEqual(self.ws.snapshot(), before)
+            self.assertEqual(len(server.requests), 1)
+            render_all(con, cfg, AT + 1)
+            self.assertFalse((cfg.home / "views/global/BRIEF.md").exists())
+            at = AT + DAY_MS
+            report = compact(con, cfg, at, selected=1, clock=lambda: at)
+            self.assertEqual((report["items"][0]["trigger"], report["refreshed"]), ("daily", 1))
+            add_fact(con, cfg, p, Kind.PREFERENCE, "另一条现行画像。", at + 1)
+            safe = dispatch(args, cfg.home, at + 1)
+            self.assertEqual(safe["state"], "ready")
+            self.assertNotIn(marker, json.dumps(safe, ensure_ascii=False))
+            self.assertNotIn(marker, server.requests[-1][3]["messages"][1]["content"])
+            self.assertEqual(self.ws.query("SELECT * FROM brief_baseline WHERE project_id=1"), [])
 
     def test_v031_ac12_profile_independent_of_project_tail_and_deduplicated(self):
         """
@@ -560,10 +717,13 @@ class BriefTest(IsolatedTest):
             result = compact(con, cfg, at, selected=1, force=True, clock=lambda: at)
             self.assertEqual((result["provider_calls"], result["fallback"]), (1, 0))
             self.assertEqual(get_global()["preferences"].splitlines(), [profile, cross])
+            saved = self.ws.query("SELECT * FROM briefs WHERE project_id=1")
             server.respond = lambda _: completion({"bad": True})
             result = compact(con, cfg, at + 1, selected=1, force=True, clock=lambda: at + 1)
-            self.assertEqual((result["provider_calls"], result["fallback"]), (1, 1))
-            self.assertEqual(get_global()["preferences"].splitlines(), [profile, cross])
+            self.assertEqual((result["provider_calls"], result["fallback"], result["reasons"]),
+                             (1, 0, {"E_CANDIDATE_INVALID": 1}))
+            self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=1"), saved)
+            self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=1"), [(0,)])
 
     def test_commit_hash_stays_searchable_and_does_not_reject_external_summary(self):
         """
@@ -599,7 +759,8 @@ class BriefTest(IsolatedTest):
                 @param payload 本机伪服务收到的完整请求。
                 @return 结构合法且无硬敏感内容的候选。
                 """
-                self.assertIn("避免堆砌日志、单号和提交 hash", payload["messages"][0]["content"])
+                self.assertIn("全局禁止搬入项目技术实现方案、表名、开关名、单号、提交 hash、日志及具体参数数值",
+                              payload["messages"][0]["content"])
                 response = candidate(request_body(payload))
                 response["brief"]["workstreams"][0]["summary"] = external
                 return completion(response)

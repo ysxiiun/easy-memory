@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
+from easy_memory.compact import compact
 from easy_memory.database import transaction
 from easy_memory.errors import EmemError
 from easy_memory.facts import add_fact, register_project
@@ -194,6 +195,60 @@ class RenderTest(IsolatedTest):
         self.assertFalse((directory / "2026-01-01.md").exists())
         self.assertEqual(unmanaged.read_text(), "保留")
         self.assertNotIn("偏好可检查的输出", (cfg.home / "views/global/preferences.md").read_text())
+
+    def test_atomic_replace_error_preserves_both_formal_briefs(self):
+        """
+        分别让项目及全局 BRIEF.md 替换失败，确认旧文件和提交后恢复的边界。
+
+        @return 无。
+        """
+        import os
+
+        cfg, con = self.memory()
+        pid = register_project(con, ProjectRef("manual", "render-fixture", "原子渲染工程", self.ws.project))
+        project = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        add_fact(con, cfg, project, Kind.RULE, "原项目规范。", AT)
+        add_fact(con, cfg, overall, Kind.PREFERENCE, "原全局偏好。", AT)
+        compact(con, cfg, AT, force=True, clock=lambda: AT)
+        render_all(con, cfg, AT)
+        paths = (cfg.home / "views/global/BRIEF.md", cfg.home / "views/projects" / project["project_key"] / "BRIEF.md")
+        real_replace = os.replace
+        for i, (target, scope, kind) in enumerate(zip(paths, (overall, project), (Kind.PREFERENCE, Kind.RULE)), 1):
+            with self.subTest(scope=scope["project_key"]):
+                before = target.read_bytes(), target.stat().st_mtime_ns
+                at = AT + i
+                marker = f"原子替换后的正式内容 {i}。"
+                add_fact(con, cfg, scope, kind, marker, at)
+                compact(con, cfg, at, force=True, clock=lambda: at)
+                persisted = self.ws.query("SELECT * FROM briefs ORDER BY project_id")
+
+                def reject(source: Path, destination: Path) -> None:
+                    """
+                    阻断当前受管目标，其他文件仍走真实单文件替换。
+
+                    @param source 生产写入的同目录临时文件。
+                    @param destination 即将替换的目标。
+                    @return 无。
+                    @throws OSError 当前目标的合成替换故障。
+                    """
+                    if destination == target:
+                        raise OSError("fixture replacement unavailable")
+                    real_replace(source, destination)
+
+                with patch("easy_memory.util.os.replace", side_effect=reject), self.assertRaises(EmemError) as failed:
+                    render_all(con, cfg, at)
+                self.assertEqual(failed.exception.code, "E_RENDER")
+                self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+                self.assertEqual(list(target.parent.glob(".emem-*")), [])
+                self.assertEqual(self.ws.query("SELECT * FROM briefs ORDER BY project_id"), persisted)
+                self.assertEqual(self.ws.query("SELECT revision=rendered FROM view_state"), [(0,)])
+                self.assertGreaterEqual(render_all(con, cfg, at)["written"], 1)
+                self.assertIn(marker, target.read_text())
+                self.assertEqual(self.ws.query("SELECT revision=rendered FROM view_state"), [(1,)])
+                modified = target.stat().st_mtime_ns
+                self.assertEqual(render_all(con, cfg, at)["written"], 0)
+                self.assertEqual(target.stat().st_mtime_ns, modified)
 
     def test_atomic_replace_error_preserves_old_derived_content(self):
         """

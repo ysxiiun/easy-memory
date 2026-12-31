@@ -11,9 +11,9 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from .config import Config
-from .database import bump_revision, invalidate_briefs, transaction
+from .database import bump_revision, transaction
 from .errors import EmemError
-from .facts import register_project, revoke_evidence
+from .facts import invalidate_project_briefs, register_project, revoke_evidence
 from .models import ProjectRef, SessionSnapshot, SourceCursor, SourceMessage
 from .preprocess import REDACTED, content_digest, sanitize_text
 from .schema import migrate
@@ -219,13 +219,7 @@ def observe_session(con, config: Config, project: ProjectRef, pid: int, project_
             UPDATE distill_jobs SET state='obsolete',reason='snapshot_changed',finished_at=?
             WHERE session_id=? AND state IN ('queued','running')
             """, (now, session))
-    if previous and (not same or (previous["state"] in {"ready", "clean"}) != (state in {"ready", "clean"})):
-        if con.execute("""
-            SELECT 1 FROM source_events e JOIN fact_evidence fe ON fe.event_id=e.id
-            JOIN facts f ON f.id=fe.fact_id WHERE e.session_id=? AND f.status='active' LIMIT 1
-            """, (session,)).fetchone():
-            invalidate_briefs(con, {pid})
-            bump_revision(con)
+
     keys = {e.key for e in events}
     for row in con.execute("SELECT id,event_key FROM source_events WHERE session_id=? AND current=1", (session,)).fetchall():
         if row["event_key"] not in keys:
@@ -261,27 +255,28 @@ def advance_cursor(con, project: ProjectRef, cursor: SourceCursor, policy: str, 
         """, (project.source, project.external_id, cursor.high_at, cursor.high_id, reconciled, policy))
 
 
-def reconcile_source(con, adapter: SourceAdapter, projects: tuple[ProjectRef, ...]) -> dict[str, tuple[int, str]]:
+def reconcile_source(con, config: Config, adapter: SourceAdapter, projects: tuple[ProjectRef, ...]) -> dict[str, tuple[int, str]]:
     """
     对比项目清单，关闭缺失或禁止项目，但保留历史审计数据。
 
     @param con 本次目录同步的事务连接。
+    @param config 当前全局可见性规则。
     @param adapter 当前静态注册的来源。
     @param projects 完整的项目发现结果，包含排除项。
     @return 正常项目从来源 ID 到内部 ID/key 的映射。
     """
     discovered = {p.external_id for p in projects}
-    for row in con.execute("SELECT id,external_id FROM projects WHERE source=? AND enabled=1", (adapter.name,)).fetchall():
+    for row in con.execute("SELECT id,external_id,project_key FROM projects WHERE source=? AND enabled=1", (adapter.name,)).fetchall():
         if row["external_id"] not in discovered:
             con.execute("UPDATE projects SET enabled=0 WHERE id=?", (row["id"],))
-            invalidate_briefs(con, {row["id"]})
+            invalidate_project_briefs(con, row, config)
             bump_revision(con)
     result = {}
     for ref in projects:
         if ref.excluded and not con.execute("SELECT 1 FROM projects WHERE source=? AND external_id=?",
                                             (ref.source, ref.external_id)).fetchone():
             continue
-        pid = register_project(con, ref)
+        pid = register_project(con, ref, config=config)
         if not ref.excluded:
             key = con.execute("SELECT project_key FROM projects WHERE id=?", (pid,)).fetchone()[0]
             result[ref.external_id] = (pid, key)
@@ -316,7 +311,7 @@ def scan(con, config: Config, now: int, *, dry_run: bool = False, adapter: Sourc
     try:
         projects = tuple(adapter.discover())
         with transaction(con):
-            enabled = reconcile_source(con, adapter, projects)
+            enabled = reconcile_source(con, config, adapter, projects)
         stats["projects"] = len(enabled)
         for project in projects:
             if project.excluded:

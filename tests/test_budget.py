@@ -49,6 +49,57 @@ class BudgetTest(IsolatedTest):
     @author Easy Coding With Qoder
     """
 
+    def test_compact_candidate_cooldown_counts_only_two_consecutive_same_inputs(self):
+        """
+        按实际整理账本顺序确认跨模型连续性、冷却边界和预占阻断优先级。
+
+        @return 无。
+        """
+        cfg, con = self.memory(distill={"provider": "openai_compatible"})
+        budget = BudgetManager(con, cfg)
+        key, other = "a" * 64, "b" * 64
+        end = AT + 3_600_001
+
+        def record(at, model, input_key, error):
+            """
+            用实际预占及结算登记一次历史供应商尝试。
+
+            @param at 本次结束时点。
+            @param model 实际模型。
+            @param input_key 整理输入指纹。
+            @param error 候选、过滤或供应商结算原因。
+            @return 无。
+            """
+            with transaction(con):
+                entry, reason = budget.reserve_compact(1, input_key, at, 10, 4, model=model, force=True)
+                self.assertIsNone(reason)
+                budget.settle_entry(entry, at, Usage(10, 2), error)
+
+        record(AT, "A", key, "E_CANDIDATE_INVALID")
+        record(end, "B", key, "E_CANDIDATE_INVALID:json_invalid")
+        self.assertIsNone(budget.compact_blocker(1, key, end, model="A", force=False))
+        record(end + 1, "A", key, "E_CANDIDATE_INVALID")
+        for offset, reason in ((-1, "candidate_cooldown"), (0, None), (1, None)):
+            self.assertEqual(budget.compact_blocker(1, key, end + 1 + 3_600_000 + offset, model="C", force=False), reason)
+        self.assertIsNone(budget.compact_blocker(1, other, end + 1, model="A", force=False))
+        self.assertIsNone(budget.compact_blocker(1, key, end + 1, model="A", force=True))
+        self.assertEqual(budget.circuit_state(end + 1, model="A")["failures"], 0)
+        with transaction(con):
+            self.assertEqual(budget.reserve_compact(1, key, end + 2, 10, 4, model="C"), (None, "candidate_cooldown"))
+            entry, _ = budget.reserve_compact(1, key, end + 2, 10, 4, model="C", force=True)
+            for force in (False, True):
+                self.assertEqual(budget.compact_blocker(1, key, end + 2, model="A", force=force), "interrupted_request")
+            budget.settle_entry(entry, end + 2, None, "E_PROVIDER_INTERRUPTED")
+            self.assertEqual(budget.compact_blocker(1, key, end + 2, model="C", force=True), "interrupted_request")
+            self.assertIsNone(budget.compact_blocker(1, key, end + 2, model="A", force=False))
+        for i, (input_key, error) in enumerate(((key, None), (key, "FILTERED:truncated=1"), (other, "E_CANDIDATE_INVALID"))):
+            with self.subTest(error=error):
+                at = end + 10 + 3 * i
+                record(at, "A", key, "E_CANDIDATE_INVALID")
+                record(at + 1, "B", key, "E_CANDIDATE_INVALID")
+                record(at + 2, "A", input_key, error)
+                self.assertIsNone(budget.compact_blocker(1, key, at + 2, model="A", force=False))
+
     def test_day_month_exact_remaining_and_unknown_usage(self):
         """
         额度刚好够可领取，超过一单位拒绝；未知用量保留跨日月占用。

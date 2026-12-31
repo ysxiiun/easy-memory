@@ -5,6 +5,8 @@
 @author Easy Coding With Qoder
 """
 
+from easy_memory.briefs import collect_inputs
+from easy_memory.compact import compact
 from easy_memory.database import transaction
 from easy_memory.distill import distill
 from easy_memory.errors import EmemError
@@ -264,7 +266,11 @@ class FactsTest(IsolatedTest):
         self._check_legacy_compound_replay(govern_first=True)
 
     def test_v031_b3_01_active_compound_merges_same_digest_evidence(self):
-        """完整摘要一致的活动复合事实可追加助手和新真人证据，不创建新版本。"""
+        """
+        完整摘要一致的活动复合事实可追加助手和新真人证据，不创建新版本。
+
+        @return 无。
+        """
         cfg, con = self.memory()
         source = self.source()
         text = "待办：核验订单；待办：检查账单。"
@@ -279,10 +285,10 @@ class FactsTest(IsolatedTest):
         old = proofs["same-digest:user"]
         with transaction(con):
             initial = CandidateFact(Kind.TASK, text, (old,))
-            self.assertEqual(insert_candidates(con, project, job, (initial,), "rule_only", at + 2), 1)
+            self.assertEqual(insert_candidates(con, cfg, project, job, (initial,), "rule_only", at + 2), 1)
             for key in ("same-digest:reply", "fresh-task"):
                 confirmed = CandidateFact(Kind.TASK, text, (old, proofs[key]))
-                self.assertEqual(insert_candidates(con, project, job, (confirmed,), "rule_only", at + 3), 0)
+                self.assertEqual(insert_candidates(con, cfg, project, job, (confirmed,), "rule_only", at + 3), 0)
         self.assertEqual(self.ws.query("SELECT status,body FROM facts"), [("active", text)])
         self.assertCountEqual(self.ws.query("""
             SELECT e.message_id FROM fact_evidence x JOIN source_events e ON e.id=x.event_id
@@ -321,7 +327,7 @@ class FactsTest(IsolatedTest):
                 confirmed = validate_candidates({"facts": [{"kind": "preference", "text": text,
                                                             "evidence_ids": [old.id, fresh.id]}]}, packet, external=False)
                 self.assertEqual(confirmed[0].evidence, (old, fresh))
-                self.assertEqual(insert_candidates(con, project, job, confirmed, "rule_only", at + 3), created)
+                self.assertEqual(insert_candidates(con, cfg, project, job, confirmed, "rule_only", at + 3), created)
         self.assertEqual(self.ws.query("""
             SELECT f.status,f.body,e.message_id FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
             JOIN source_events e ON e.id=x.event_id ORDER BY f.id,e.id
@@ -522,16 +528,16 @@ class FactsTest(IsolatedTest):
         packet = EvidencePacket("p_fixture", tuple(events))
         first = CandidateFact(Kind.PREFERENCE, text, (events[0],))
         with transaction(con):
-            self.assertEqual(insert_candidates(con, pid, jid, (first,), "rule_only", at + 2), 1)
+            self.assertEqual(insert_candidates(con, cfg, pid, jid, (first,), "rule_only", at + 2), 1)
             fid, original = con.execute("SELECT id,public_id FROM facts").fetchone()
             con.execute("UPDATE facts SET status='review' WHERE id=?", (fid,))
             unindex_fact(con, fid)
         revision = con.execute("SELECT revision FROM view_state").fetchone()[0]
         with transaction(con):
-            self.assertEqual(insert_candidates(con, pid, jid, (first,), "rule_only", at + 3), 0)
+            self.assertEqual(insert_candidates(con, cfg, pid, jid, (first,), "rule_only", at + 3), 0)
             confirmed = validate_candidates({"facts": [{"kind": "preference", "text": text,
                                                         "evidence_ids": [events[0].id, events[1].id]}]}, packet)
-            self.assertEqual(insert_candidates(con, pid, jid, confirmed, "rule_only", at + 4), 1)
+            self.assertEqual(insert_candidates(con, cfg, pid, jid, confirmed, "rule_only", at + 4), 1)
         active, = self.ws.query("SELECT id FROM facts WHERE status='active'")
         self.assertEqual(self.ws.query("SELECT status FROM facts ORDER BY id"), [("review",), ("active",)])
         self.assertEqual(self.ws.query("SELECT event_id FROM fact_evidence WHERE fact_id=?", active), [(events[1].event_id,)])
@@ -542,7 +548,7 @@ class FactsTest(IsolatedTest):
         with transaction(con):
             self.assertEqual(forget_fact(con, original, at + 5)["forgotten_versions"], 2)
             fresh = CandidateFact(Kind.PREFERENCE, text, (events[2],))
-            self.assertEqual(insert_candidates(con, pid, jid, (fresh,), "rule_only", at + 6), 0)
+            self.assertEqual(insert_candidates(con, cfg, pid, jid, (fresh,), "rule_only", at + 6), 0)
         self.assertEqual(self.ws.query("SELECT count(*) FROM facts WHERE status='active'"), [(0,)])
 
     def test_external_attachment_to_local_preference_survives_original_revocation(self):
@@ -571,7 +577,7 @@ class FactsTest(IsolatedTest):
                 packet = EvidencePacket("p_fixture", (proofs[label],))
                 candidates = validate_candidates({"facts": [{"kind": "preference", "text": text,
                                                              "evidence_ids": ["e1"]}]}, packet, external=origin != "rule_only")
-                self.assertEqual(insert_candidates(con, project, jobs[label], candidates, origin, at + 2), expected)
+                self.assertEqual(insert_candidates(con, cfg, project, jobs[label], candidates, origin, at + 2), expected)
             self.assertEqual(con.execute("SELECT count(*) FROM fact_evidence").fetchone()[0], 2)
             revoke_evidence(con, proofs["local-proof"].event_id, at + 3)
         self.assertEqual(self.ws.query("SELECT body,status,origin FROM facts"), [(text, "active", "rule_only")])
@@ -611,7 +617,7 @@ class FactsTest(IsolatedTest):
             events = [con.execute("SELECT id,excerpt FROM source_events WHERE message_id=? AND role='user' AND current=1",
                                   (name + ":user",)).fetchone() for name in names]
             proof = tuple(Evidence(f"e{i}", "user", row["excerpt"], row["id"]) for i, row in enumerate(events, 1))
-            return insert_candidates(con, project, jobs[names[0]], (CandidateFact(Kind.PREFERENCE, text, proof),),
+            return insert_candidates(con, cfg, project, jobs[names[0]], (CandidateFact(Kind.PREFERENCE, text, proof),),
                                      "openai_compatible", now)
 
         with transaction(con):
@@ -686,6 +692,128 @@ class FactsTest(IsolatedTest):
         for table in ("facts_fts", "facts_cjk_fts", "fact_entities"):
             self.assertEqual(self.ws.query(f"SELECT count(*) FROM {table}"), [(0,)])
 
+    def _assert_refill_after_ageing(self, *, window: bool, automatic: bool, keep_input: bool = False) -> None:
+        """
+        生成双层正式正文后令事实自然老化，不借助 compact 或 render 就补入新事实。
+
+        @param window 是否通过 21 天窗口老化；否则使用显式到期。
+        @param automatic 是否通过真实扫描及蒸馏补录。
+        @param keep_input 是否保留另一条未老化的输入作为对照。
+        @return 无。
+        """
+        cfg, con = self.memory()
+        source = self.source()
+        scan(con, cfg, AT)
+        project = con.execute("SELECT * FROM projects WHERE external_id='fixture-project'").fetchone()
+        pid = project["id"]
+        cutoff = AT + (21 * 86_400_000 + 1 if window else 86_400_000)
+        kind = Kind.NOTE if window else Kind.RULE
+        with transaction(con):
+            add_fact(con, cfg, project, kind, "已经储存到旧正式正文的记录。", AT, None if window else cutoff)
+            if keep_input:
+                add_fact(con, cfg, project, Kind.RULE, "仍然有效的独立长期规则。", AT)
+        report = compact(con, cfg, AT, force=True, clock=lambda: AT)
+        self.assertEqual(report["refreshed"], 2)
+        sql = "SELECT * FROM briefs ORDER BY project_id"
+        saved = self.ws.query(sql)
+        self.assertTrue(all(item.has_input == keep_input for item in collect_inputs(con, cfg, cutoff).values()))
+
+        if automatic:
+            source.thread("refill", text="发布必须核对新增事实。", at=cutoff - 1_300_000)
+            scan(con, cfg, cutoff)
+            scan(con, cfg, cutoff + 1)
+            self.assertEqual(distill(con, cfg, cutoff + 2, clock=lambda: cutoff + 2)["facts_created"], 1)
+        else:
+            with transaction(con):
+                add_fact(con, cfg, project, Kind.RULE, "人工新增事实。", cutoff)
+        inputs = collect_inputs(con, cfg, cutoff + 2)
+        self.assertEqual(len(inputs[pid].facts), 2 if keep_input else 1)
+        self.assertTrue(all(item.has_input for item in inputs.values()))
+        if keep_input:
+            self.assertEqual(self.ws.query(sql), saved)
+            self.assertTrue(all(item.formal for item in inputs.values()))
+        else:
+            self.assertEqual(self.ws.query("SELECT brief_json,pending_global FROM briefs ORDER BY project_id"), [(None, 0), (None, 0)])
+            self.assertTrue(all(item.body is None for item in inputs.values()))
+
+    def test_add_does_not_revive_formal_brief_after_expiry(self):
+        """
+        人工补录不能复活因最后一条事实到期失效的正文。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=False, automatic=False)
+
+    def test_add_does_not_revive_formal_brief_after_window(self):
+        """
+        人工补录不能复活因最后一条事实跨窗产生的旧正文。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=True, automatic=False)
+
+    def test_distill_does_not_revive_formal_brief_after_expiry(self):
+        """
+        蒸馏提交新活动事实时，先清除到期归零的两级正文。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=False, automatic=True)
+
+    def test_distill_does_not_revive_formal_brief_after_window(self):
+        """
+        蒸馏提交新活动事实时，同样清除滚动窗口归零的两级正文。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=True, automatic=True)
+
+    def test_add_keeps_formal_briefs_when_one_input_expires(self):
+        """
+        只有一条输入到期时，人工补录不清空仍可读的两级正式正文。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=False, automatic=False, keep_input=True)
+
+    def test_distill_keeps_formal_briefs_when_one_input_leaves_window(self):
+        """
+        仅部分输入跨出窗口时，蒸馏补录保留两级正式正文及生成时间。
+
+        @return 无。
+        """
+        self._assert_refill_after_ageing(window=True, automatic=True, keep_input=True)
+
+    def test_natural_expiration_keeps_formal_briefs_until_old_source_is_revoked(self):
+        """
+        已到期事实从有效输入移出，但其直接证据编辑仍须使保留中的两级正文失效。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        source = self.source()
+        source.thread(text="发布必须留存即将到期的检查记录。")
+        at = AT + 1_300_000
+        scan(con, cfg, at)
+        scan(con, cfg, at + 1)
+        distill(con, cfg, at + 2, clock=lambda: at + 2)
+        pid, = self.ws.query("SELECT project_id FROM facts")[0]
+        project = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        con.execute("UPDATE facts SET expires_at=?", (at + 4,))
+        add_fact(con, cfg, project, Kind.RULE, "持续有效的独立规则。", at + 2)
+        compact(con, cfg, at + 3, force=True, clock=lambda: at + 3)
+        saved = self.ws.query("SELECT * FROM briefs ORDER BY project_id")
+        with transaction(con):
+            self.assertEqual(expire_facts(con, at + 4), 1)
+        item = collect_inputs(con, cfg, at + 4)[pid]
+        self.assertEqual([f["body"] for f in item.facts], ["持续有效的独立规则。"])
+        self.assertIn("即将到期的检查记录", item.body["architecture"])
+        self.assertEqual(self.ws.query("SELECT * FROM briefs ORDER BY project_id"), saved)
+        source.update("thread-01", at=AT + 1, text="已编辑曾作为直接证据的源文本。")
+        scan(con, cfg, at + 5)
+        self.assertEqual(self.ws.query("SELECT status FROM facts ORDER BY id"), [("expired",), ("active",)])
+        self.assertEqual(self.ws.query("SELECT brief_json FROM briefs ORDER BY project_id"), [(None,), (None,)])
+
     def test_shared_evidence_retains_independently_supported_fact(self):
         """
         遗忘清除共享证据，另一条仍有独立真人支持的事实保持可见。
@@ -704,7 +832,7 @@ class FactsTest(IsolatedTest):
         project = con.execute("SELECT id FROM projects WHERE source='t3_sqlite'").fetchone()[0]
         now = AT + 1_300_002
         with transaction(con):
-            insert_candidates(con, project, task, (
+            insert_candidates(con, cfg, project, task, (
                 CandidateFact(Kind.RULE, "校验版本", (shared,)),
                 CandidateFact(Kind.RULE, "复核清单", (shared, independent)),
             ), "rule_only", now)

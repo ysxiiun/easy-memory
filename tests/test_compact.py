@@ -6,12 +6,15 @@
 """
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote, quote_plus
@@ -354,7 +357,7 @@ class CompactTest(IsolatedTest):
         key = project["project_key"]
         at = now_ms() - 2000
         expired, = self.add(con, cfg, project, "先前到期的检查记录", at=at, expiry=at + 1000)
-        self.add(con, cfg, project, *(f"当前规则第 {i} 项" for i in range(5)), at=at)
+        self.add(con, cfg, project, *(f"当前规则第 {i} 项" for i in range(10)), at=at)
         overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
         self.add(con, cfg, overall, "我长期使用合成系统 fixtureSystem。", at=at, kind=Kind.PREFERENCE)
         status_sql = "SELECT status FROM facts WHERE public_id=?"
@@ -384,7 +387,7 @@ class CompactTest(IsolatedTest):
             briefs = "SELECT brief_json,generated_at,last_compacted_at,mode FROM briefs ORDER BY project_id"
             saved = w.query(briefs)
             self.assertEqual([row[3] for row in saved], ["external", "external"])
-            self.assertEqual(w.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (project["id"],)), [(5,)])
+            self.assertEqual(w.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (project["id"],)), [(10,)])
             # 模拟旧行尚未实体化，由后续独立 render 再次处理。
             con.execute("UPDATE facts SET status='active',retired_at=NULL WHERE public_id=?", (expired,))
             w.call("render")
@@ -548,7 +551,7 @@ class CompactTest(IsolatedTest):
             first = request_body(server.requests[-1][3])["projects"][0]
             self.assertEqual((first["project"], first["brief"]["architecture"]), (key, projected_sentence))
 
-            self.assertEqual(w.call("compact", "--project", key, "--force")[0]["provider_calls"], 2)
+            self.assertEqual(w.call("compact", "--project", key, "--force")[0]["provider_calls"], 1)
             self.assertEqual(w.call("brief", "--project", key)[0]["brief"], formal)
             self.assertEqual(w.call("compact", "--global", "--force")[0]["provider_calls"], 1)
             last = server.requests[-1]
@@ -676,10 +679,11 @@ class CompactTest(IsolatedTest):
                 with self.subTest(brief_url=url):
                     formal["position"] = f"已核对 [示例指南]({url})。"
                     report = self.run_compact(con, cfg, at=TICK + i, selected=reuse["id"], force=True)
-                    self.assertEqual((report["provider_calls"], report["fallback"]), (2, 0))
+                    self.assertEqual((report["provider_calls"], report["fallback"]), (1, 0))
                     ((stored,),) = w.query("SELECT brief_json FROM briefs WHERE project_id=?", (reuse["id"],))
                     position = f"已核对 示例指南 ({url})。"
                     self.assertEqual(json.loads(stored)["position"], position)
+                    self.assertEqual(self.run_compact(con, cfg, TICK + i, selected=1, force=True)["provider_calls"], 1)
                     last = request_body(server.requests[-1][3])
                     reused = next(p["brief"] for p in last["projects"] if p["project"] == reuse["project_key"])
                     if url in public:
@@ -723,7 +727,7 @@ class CompactTest(IsolatedTest):
         self.add(con, cfg, overall, global_rule, *unsafe)
         cached_rule, clipped_note = "缓存正文仍有独立规则。", "缩略工程仍有安全定位。"
         self.add(con, cfg, cached, cached_rule)
-        self.run_compact(con, cfg, selected=cached["id"], force=True)
+        self.run_compact(con, cfg, now_ms(), selected=cached["id"], force=True)
         cached_body = {**PROJECT_BODY, "open_items": f"存量正式正文提及{message}旧记录。"}
         con.execute("UPDATE briefs SET brief_json=? WHERE project_id=?", (json.dumps(cached_body), cached["id"]))
 
@@ -740,7 +744,9 @@ class CompactTest(IsolatedTest):
             w.configure(source={"ignore_projects": ignored}, distill={"provider": "openai_compatible",
                         "openai_compatible": {"base_url": server.base, "model": "fixture-model"}})
             report = w.call("compact", "--force", *project_args)[0]
-            self.assertEqual((report["provider_calls"], report["fallback"], len(server.requests)), (2, 0, 2))
+            self.assertEqual((report["provider_calls"], report["fallback"]), (1, 0))
+            report = w.call("compact", "--global", "--force")[0]
+            self.assertEqual((report["provider_calls"], report["fallback"], len(server.requests)), (1, 0, 2))
             packets = [request_body(entry[3]) for entry in server.requests]
 
         binary, capture = w.root / "fake-qoder", w.root / "captured-qoder.json"
@@ -896,7 +902,7 @@ class CompactTest(IsolatedTest):
 
         cached_rule, clipped_note = "缓存工程仍保留已核验的规则。", "缩略工程仍有安全定位。"
         self.add(con, cfg, cached, cached_rule)
-        self.run_compact(con, cfg, selected=cached["id"], force=True)
+        self.run_compact(con, cfg, now_ms(), selected=cached["id"], force=True)
         stale = {**PROJECT_BODY, "open_items": unsafe[0]}
         con.execute("UPDATE briefs SET brief_json=? WHERE project_id=?", (json.dumps(stale), cached["id"]))
         self.add(con, cfg, clipped, "核" * 238 + "/tmpSuffix")
@@ -909,7 +915,9 @@ class CompactTest(IsolatedTest):
             w.configure(source={"ignore_projects": ignored}, distill={"provider": "openai_compatible",
                         "openai_compatible": {"base_url": server.base, "model": "fixture-model"}})
             report = w.call("compact", "--force", *project_args)[0]
-            self.assertEqual((report["provider_calls"], report["fallback"], len(server.requests)), (2, 0, 2))
+            self.assertEqual((report["provider_calls"], report["fallback"]), (1, 0))
+            report = w.call("compact", "--global", "--force")[0]
+            self.assertEqual((report["provider_calls"], report["fallback"], len(server.requests)), (1, 0, 2))
             packets = [request_body(entry[3]) for entry in server.requests]
 
         binary, capture = w.root / "fake-root-qoder", w.root / "captured-root-qoder.json"
@@ -1077,9 +1085,11 @@ class CompactTest(IsolatedTest):
             server.respond = respond
             w.configure(source=settings, distill={"provider": "openai_compatible",
                         "openai_compatible": {"base_url": server.base, "model": "fixture-model"}})
-            for key in (cached, visible):
+            for i, key in enumerate((cached, visible)):
                 report = w.call("compact", "--project", key, "--force")[0]
-                self.assertEqual((report["provider_calls"], report["fallback"]), (2, 0))
+                self.assertEqual((report["provider_calls"], report["fallback"]), (2 - i, 0))
+                if i:
+                    self.assertEqual(w.call("compact", "--global", "--force")[0]["provider_calls"], 1)
             packets = [request_body(entry[3]) for entry in server.requests]
             if stale is not None:
                 # 复用存量正式简报时，等价路径不能借合法 URL 跳过身份校验。
@@ -1314,37 +1324,45 @@ class CompactTest(IsolatedTest):
 
     def test_provisional_count_and_exact_interval_follow_fact_sets(self):
         """
-        不同项目分别覆盖首轮间隔、四条临时、第五条即时和无新增的不重写。
+        独立核对 9/10 条、首次豁免、2 小时冷却和首次 24 小时间隔的毫秒边界。
 
         @return 无。
         """
         cfg, con = self.memory()
         project = self.project(con, "alpha")
         pid = project["id"]
-        self.add(con, cfg, project, "首项长期规范", expiry=TICK + DAY + 100)
-        first = self.run_compact(con, cfg, TICK + DAY - 1, selected=pid)
-        self.assertEqual((first["due"], first["provisional"], first["items"][0]["new_active"]), (0, 2, 1))
-        self.assertEqual(self.ws.query("SELECT last_compacted_at FROM briefs WHERE project_id=?", (pid,)), [(None,)])
+        self.add(con, cfg, project, *(f"首批规则{i}" for i in range(9)))
+        first = self.run_compact(con, cfg, selected=pid)
+        self.assertEqual([i["trigger"] for i in first["items"]], ["changed", "initial"])
+        self.assertEqual((first["provisional"], first["refreshed"], first["items"][0]["new_active"]), (1, 1, 9))
         self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline"), [(0,)])
         snapshot = self.ws.snapshot()
-        self.assertEqual(self.run_compact(con, cfg, TICK + DAY - 1, selected=pid)["provisional"], 0)
+        self.assertEqual(self.run_compact(con, cfg, TICK + 1, selected=pid)["provisional"], 0)
         self.assertEqual(self.ws.snapshot(), snapshot)
-        formal = self.run_compact(con, cfg, TICK + DAY, selected=pid)
-        self.assertEqual([i["trigger"] for i in formal["items"]], ["interval", "project_refresh"])
-        self.assertEqual((formal["refreshed"], formal["provider_calls"]), (2, 0))
 
-        added_at = TICK + DAY + 100
-        self.add(con, cfg, project, *(f"第 {i} 项长期规则" for i in range(4)), at=added_at)
-        late = self.run_compact(con, cfg, TICK + 2 * DAY - 1, selected=pid)
-        self.assertEqual((late["items"][0]["active_facts"], late["items"][0]["new_active"], late["due"]), (4, 4, 0))
-        self.assertEqual(self.ws.query("SELECT last_compacted_at FROM briefs WHERE project_id=?", (pid,)), [(TICK + DAY,)])
-        self.add(con, cfg, project, "第五项长期规则", at=added_at)
-        counted = self.run_compact(con, cfg, TICK + 2 * DAY - 1, selected=pid)
-        self.assertEqual((counted["items"][0]["trigger"], counted["refreshed"], counted["items"][0]["new_active"]), ("count", 2, 5))
-        snapshot = self.ws.snapshot()
-        quiet = self.run_compact(con, cfg, TICK + 32 * DAY, selected=pid)
-        self.assertEqual((quiet["refreshed"], quiet["provider_calls"], quiet["items"][0]["trigger"]), (0, 0, "not_due"))
-        self.assertEqual(self.ws.snapshot(), snapshot)
+        start = TICK + 2
+        self.add(con, cfg, project, "第十项独立规则", at=start)
+        formal = self.run_compact(con, cfg, start, selected=pid)
+        self.assertEqual([i["trigger"] for i in formal["items"]], ["count", "not_due"])
+        self.assertEqual((formal["refreshed"], formal["provider_calls"]), (1, 0))
+        self.add(con, cfg, project, *(f"下一批规则{i}" for i in range(10)), at=start + 1)
+        before = self.ws.query("SELECT * FROM briefs WHERE project_id=?", (pid,))
+        cutoff = start + 7_200_000
+        for offset, expected in ((-1, "not_due"), (0, "count"), (1, "count")):
+            preview = self.run_compact(con, cfg, cutoff + offset, selected=pid, dry_run=True)["items"][0]
+            self.assertEqual((preview["trigger"], preview["new_active"]), (expected, 10))
+        wait = self.run_compact(con, cfg, cutoff - 1, selected=pid)
+        self.assertEqual((wait["refreshed"], wait["provisional"]), (0, 0))
+        self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=?", (pid,)), before)
+        self.assertEqual(self.run_compact(con, cfg, cutoff, selected=pid)["items"][0]["action"], "local")
+
+        interval = self.project(con, "first-interval")
+        self.add(con, cfg, interval, "独立时间门槛事实", at=cutoff)
+        for offset, expected in ((-1, "changed"), (0, "interval"), (1, "interval")):
+            preview = self.run_compact(con, cfg, cutoff + DAY + offset, selected=interval["id"], dry_run=True)
+            self.assertEqual(preview["items"][0]["trigger"], expected)
+        self.assertEqual(self.run_compact(con, cfg, cutoff + DAY, selected=interval["id"])["items"][0]["trigger"], "interval")
+        self.assertEqual(self.run_compact(con, cfg, cutoff + 32 * DAY, selected=pid)["items"][0]["trigger"], "not_due")
         self.assertEqual(self.ws.query("SELECT count(*) FROM usage_ledger"), [(0,)])
 
     def test_only_valid_facts_count_at_exact_day_after_formal_refresh(self):
@@ -1374,6 +1392,185 @@ class CompactTest(IsolatedTest):
         self.assertIn("单独一条现行新增约定", payload[0])
         self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (pid,)), [(2,)])
 
+    def test_global_midnight_obeys_configured_zone_and_actual_commit_time(self):
+        """
+        UTC 日期未变、夏令时短日和系统时区均按本地午夜判断，不按固定 24 小时判断。
+
+        @return 无。
+        """
+        _, con = self.memory()
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        cases = (("Asia/Shanghai", datetime(2026, 1, 1, 16, tzinfo=UTC), 1),
+                 ("America/New_York", datetime(2026, 3, 9, 4, tzinfo=UTC), 23 * 3_600_000),
+                 ("local", datetime(2026, 3, 10, 7, tzinfo=UTC), 1))
+        try:
+            with patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+                time.tzset()
+                for i, (zone, when, elapsed) in enumerate(cases):
+                    with self.subTest(zone=zone):
+                        cfg = self.ws.configure(general={"timezone": zone})
+                        midnight = int(when.timestamp() * 1000)
+                        start = midnight - elapsed
+                        self.add(con, cfg, overall, f"合成长期偏好 {i}。", at=start, kind=Kind.PREFERENCE)
+                        seeded = self.run_compact(con, cfg, start, selected=1, force=bool(i))
+                        self.assertEqual(seeded["items"][0]["trigger"], "force" if i else "initial")
+                        self.assertEqual(self.run_compact(con, cfg, midnight, selected=1)["items"][0]["trigger"], "not_due")
+                        self.add(con, cfg, overall, f"新增全局偏好 {i}。", at=midnight - 1, kind=Kind.PREFERENCE)
+                        before = self.ws.snapshot()
+                        self.assertEqual(self.run_compact(con, cfg, midnight - 1, selected=1)["items"][0]["trigger"], "not_due")
+                        preview = self.run_compact(con, cfg, midnight, selected=1, dry_run=True)["items"][0]
+                        self.assertEqual((preview["trigger"], preview["planned_action"]), ("daily", "local"))
+                        self.assertEqual(self.ws.snapshot(), before)
+                        actual = compact(con, cfg, midnight, selected=1, clock=lambda: midnight + 12)["items"][0]
+                        self.assertEqual((actual["trigger"], actual["action"]), ("daily", "local"))
+                        self.assertEqual(self.ws.query("SELECT last_compacted_at FROM briefs WHERE project_id=1"), [(midnight + 12,)])
+                        self.add(con, cfg, overall, f"同日第二条变化 {i}。", at=midnight + 13, kind=Kind.PREFERENCE)
+                        for now in (midnight + 13, midnight - 1):
+                            self.assertEqual(self.run_compact(con, cfg, now, selected=1)["items"][0]["trigger"], "not_due")
+        finally:
+            time.tzset()
+
+    def test_global_daily_ignores_ordinary_project_input_and_legacy_hash_upgrade(self):
+        """
+        指纹升级和仍活跃项目的普通新增不触发全局；活跃集合和画像各自独立触发。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        project = self.project(con, "material-one")
+        self.add(con, cfg, project, "已有项目长期规则。")
+        self.run_compact(con, cfg, selected=1)
+        con.execute("UPDATE briefs SET source_hash=? WHERE project_id=1", ("0" * 64,))
+        saved = self.ws.query("SELECT * FROM briefs WHERE project_id=1")
+        self.add(con, cfg, project, "只增加项目里的普通观察。", at=TICK + 1, kind=Kind.NOTE)
+        self.assertEqual(self.run_compact(con, cfg, TICK + DAY, selected=1)["items"][0]["trigger"], "not_due")
+        self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=1"), saved)
+
+        newcomer = self.project(con, "material-two")
+        self.add(con, cfg, newcomer, "仅新项目进入活跃集合。", at=TICK + DAY + 1, kind=Kind.NOTE)
+        self.assertEqual(self.run_compact(con, cfg, TICK + DAY + 1, selected=1)["items"][0]["trigger"], "daily")
+        self.add(con, cfg, project, "长期使用合成工具。", at=TICK + DAY + 2, kind=Kind.PREFERENCE)
+        self.assertEqual(self.run_compact(con, cfg, TICK + 2 * DAY, selected=1)["items"][0]["trigger"], "daily")
+        self.assertEqual(self.ws.query("SELECT * FROM brief_baseline"), [])
+
+    def test_existing_formal_briefs_survive_same_input_failures_and_cooldown(self):
+        """
+        两级正式正文、基线、Markdown 字节和修订保持不变；冷却预演与实跑一致。
+
+        @return 无。
+        """
+        from tests.support import file_stamp
+
+        local, con = self.memory()
+        p = self.project(con, "cooldown-two-scopes")
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, local, p, "初次项目规则。")
+        self.add(con, local, overall, "初次全局偏好。", kind=Kind.PREFERENCE)
+        with HTTPStub() as server:
+            cfg = self.external(server)
+            server.respond = valid_response
+            self.assertEqual(self.run_compact(con, cfg, force=True)["refreshed"], 2)
+            at = TICK + DAY
+            self.add(con, cfg, p, *(f"下一份项目材料 {i}。" for i in range(10)), at=at)
+            self.add(con, cfg, overall, "下一份全局画像。", at=at, kind=Kind.PREFERENCE)
+            render_all(con, cfg, at)
+            paths = sorted(cfg.home.glob("views/**/BRIEF.md"))
+            self.assertEqual(len(paths), 2)
+            timestamps = [file_stamp(path) for path in paths]
+            queries = ("SELECT * FROM briefs ORDER BY project_id", "SELECT * FROM brief_baseline ORDER BY 1,2",
+                       "SELECT * FROM view_state")
+            saved = [self.ws.query(sql) for sql in queries]
+
+            server.respond = lambda _: completion("{invalid")
+            for now in (at, at + 1):
+                report = self.run_compact(con, cfg, now)
+                self.assertEqual((report["provider_calls"], report["refreshed"], report["fallback"], report["retired"]), (2, 0, 0, 0))
+                self.assertEqual([(i["action"], i["reason"]) for i in report["items"]], [("skip", "E_CANDIDATE_INVALID")] * 2)
+                self.assertEqual(report["filtered_reasons"], {"json_invalid": 2})
+            done = self.ws.query("SELECT state,used_in,used_out,error_code FROM usage_ledger ORDER BY id")
+            self.assertEqual(done[2:], [("settled", 42, 7, "E_CANDIDATE_INVALID:json_invalid")] * 4)
+            snapshot = self.ws.snapshot()
+            for dry in (True, False):
+                cooled = self.run_compact(con, cfg, at + 2, dry_run=dry)
+                self.assertEqual((cooled["due"], cooled["provider_calls"], cooled["reasons"]), (2, 0, {"candidate_cooldown": 2}))
+                actions = "planned_action" if dry else "action"
+                self.assertEqual([i[actions] for i in cooled["items"]], ["skip", "skip"])
+                if dry:
+                    self.assertEqual(cooled["estimated_provider_calls"], 0)
+                self.assertEqual(self.ws.snapshot(), snapshot)
+            self.assertEqual([self.ws.query(sql) for sql in queries], saved)
+            render_all(con, cfg, at + 2)
+            self.assertEqual([file_stamp(path) for path in paths], timestamps)
+            self.assertEqual(BudgetManager(con, cfg).circuit_state(at + 2, model="fixture-model")["failures"], 0)
+
+            forced = self.run_compact(con, cfg, at + 3, selected=p["id"], force=True)
+            self.assertEqual([(i["trigger"], i["action"], i["reason"]) for i in forced["items"]],
+                             [("force", "skip", "E_CANDIDATE_INVALID"), ("daily", "skip", "candidate_cooldown")])
+            self.assertEqual((forced["provider_calls"], len(server.requests)), (1, 7))
+            self.assertEqual(self.ws.query(queries[0])[0], saved[0][0])
+
+    def test_external_body_requires_explicit_scope_force_to_change_to_rule_only(self):
+        """
+        切为本地规则后，项目和全局只在各自收到强刷时替换已有外部正文。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        project = self.project(con, "scope-force")
+        overall = con.execute("SELECT * FROM projects WHERE id=1").fetchone()
+        self.add(con, cfg, project, "初次项目规范。")
+        with HTTPStub() as server:
+            server.respond = valid_response
+            external = self.external(server)
+            self.assertEqual(self.run_compact(con, external, force=True)["provider_calls"], 2)
+            at = TICK + DAY
+            cfg = self.ws.configure()
+            self.add(con, cfg, project, *(f"项目新增规范{i}。" for i in range(10)), at=at)
+            self.add(con, cfg, overall, "需要更新的全局偏好。", at=at, kind=Kind.PREFERENCE)
+            sql = "SELECT * FROM briefs ORDER BY project_id"
+            saved = self.ws.query(sql)
+            for dry in (True, False):
+                denied = self.run_compact(con, cfg, at, dry_run=dry)
+                self.assertEqual((denied["due"], denied["reasons"], denied["refreshed"]), (2, {"external_preserved": 2}, 0))
+                self.assertEqual(self.ws.query(sql), saved)
+            forced = self.run_compact(con, cfg, at + 1, selected=project["id"], force=True)
+            self.assertEqual([(i["trigger"], i["action"]) for i in forced["items"]], [("force", "local"), ("daily", "skip")])
+            self.assertEqual(self.ws.query(sql)[0], (*saved[0][:-1], 1))
+            final = self.run_compact(con, cfg, at + 2, selected=1, force=True)
+            self.assertEqual((final["selected"], final["items"][0]["action"], len(server.requests)), (1, "local", 2))
+
+    def test_failed_primary_and_backup_keep_formal_project_then_backup_can_replace(self):
+        """
+        双模型失败只结算实际调用，备选得到合法结果后仍按外部模式正式替换。
+
+        @return 无。
+        """
+        cfg, con = self.memory()
+        project = self.project(con, "keep-through-backup")
+        self.add(con, cfg, project, "已经整理的项目规则。")
+        with HTTPStub() as server:
+            server.respond = valid_response
+            external = self.ws.configure(distill={"provider": "openai_compatible", "openai_compatible": {
+                "base_url": server.base, "compact_model": "fixture-primary", "compact_fallback_model": "fixture-backup"}})
+            self.assertEqual(self.run_compact(con, external, force=True)["provider_calls"], 2)
+            saved = self.ws.query("SELECT * FROM briefs ORDER BY project_id")
+            self.add(con, external, project, "首轮失败后的整理材料。", at=TICK + 1)
+            server.status = 503
+            failed = self.run_compact(con, external, TICK + 1, selected=project["id"], force=True)
+            first = failed["items"][0]
+            self.assertEqual((first["action"], first["reason"], failed["provider_calls"], failed["fallback"]),
+                             ("skip", "E_PROVIDER_HTTP", 2, 0))
+            self.assertEqual(self.ws.query("SELECT * FROM briefs ORDER BY project_id"), saved)
+            self.assertEqual(self.ws.query("SELECT model,state,error_code FROM usage_ledger ORDER BY id")[-2:],
+                             [("fixture-primary", "unknown", "E_PROVIDER_HTTP"), ("fixture-backup", "unknown", "E_PROVIDER_HTTP")])
+
+            self.add(con, external, project, "新的项目整理材料。", at=TICK + 2)
+            server.status = 200
+            success = self.run_compact(con, external, TICK + 2, selected=project["id"], force=True)
+            self.assertEqual((success["items"][0]["action"], success["provider_calls"], server.requests[-1][3]["model"]),
+                             ("external", 1, "fixture-backup"))
+            self.assertEqual(self.ws.query("SELECT mode FROM briefs WHERE project_id=?", (project["id"],)), [("external",)])
+
     def test_global_inputs_and_pending_resume_after_project_commit(self):
         """
         全局仅计偏好规范，并能接续已提交项目而未提交全局的中断。
@@ -1386,22 +1583,28 @@ class CompactTest(IsolatedTest):
         self.add(con, cfg, p, "未届期项目输入")
         self.add(con, cfg, g, *(f"全局备注 {i}" for i in range(5)), kind=Kind.NOTE)
         self.assertEqual(self.run_compact(con, cfg, selected=1, force=True)["items"][0]["new_active"], 0)
-        self.add(con, cfg, g, "长期偏好仅一条", kind=Kind.PREFERENCE)
-        self.assertEqual(self.run_compact(con, cfg, TICK + DAY - 1, selected=1)["provisional"], 1)
-        result = self.run_compact(con, cfg, TICK + DAY, selected=1)
-        self.assertEqual((result["selected"], result["items"][0]["new_active"], result["refreshed"]), (1, 1, 1))
-        self.assertEqual(self.ws.query("SELECT project_id FROM briefs"), [(1,)])
+        self.add(con, cfg, g, "长期偏好仅一条", at=TICK + 1, kind=Kind.PREFERENCE)
+        full = "SELECT * FROM briefs WHERE project_id=1"
+        old, = self.ws.query(full)
+        same_day = self.run_compact(con, cfg, TICK + 2, selected=p["id"], force=True)
+        self.assertEqual([i["trigger"] for i in same_day["items"]], ["force", "not_due"])
+        self.assertEqual(self.ws.query(full), [(*old[:-1], 1)])
+        self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (p["id"],)), [(1,)])
 
         con.execute("CREATE TRIGGER fail_global BEFORE UPDATE OF brief_json ON briefs WHEN NEW.project_id=1 AND NEW.brief_json IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        with self.assertRaises(EmemError) as failure:
-            self.run_compact(con, cfg, TICK + DAY + 1, selected=p["id"], force=True)
-        self.assertEqual(failure.exception.code, "E_STORAGE")
-        self.assertEqual(self.ws.query("SELECT brief_json,pending_global FROM briefs WHERE project_id=1"), [(None, 1)])
-        self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (p["id"],)), [(1,)])
-        con.execute("DROP TRIGGER fail_global")
-        recovered = self.run_compact(con, cfg, TICK + DAY + 2)
+        with closing(connect_write(cfg.db)) as reopened:
+            with self.assertRaises(EmemError) as failure:
+                self.run_compact(reopened, cfg, TICK + DAY, selected=1)
+            self.assertEqual(failure.exception.code, "E_STORAGE")
+            failed, = failure.exception.details["compact"]["items"]
+            self.assertEqual((failed["trigger"], failed["action"], failed["reason"]), ("daily", "skip", "E_STORAGE"))
+            self.assertEqual(self.ws.query(full), [(*old[:-1], 1)])
+            self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=1"), [(0,)])
+            reopened.execute("DROP TRIGGER fail_global")
+            recovered = self.run_compact(reopened, cfg, TICK + DAY + 1)
         self.assertEqual([i["action"] for i in recovered["items"]], ["skip", "local"])
         self.assertEqual(self.ws.query("SELECT pending_global FROM briefs WHERE project_id=1"), [(0,)])
+        self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=1"), [(1,)])
 
     def test_http_global_workstreams_sort_any_valid_subset_and_filter_invalid_entries(self):
         """
@@ -1420,6 +1623,7 @@ class CompactTest(IsolatedTest):
                      ((0, 0), keys[:1], {"invalid_workstream": 1}), ((0, 3), keys[:1], {"invalid_workstream": 1}),
                      ((0, 0, 1, 2), keys, {"invalid_workstream": 1}), ((3,), keys, {"invalid_workstream": 1, "schema_invalid": 1}))
             for i, (indexes, expected, filtered) in enumerate(cases):
+                before = self.ws.query("SELECT * FROM briefs WHERE project_id=1")
                 def respond(payload):
                     """
                     用本次实际请求的匿名键构造指定保留集合。
@@ -1440,10 +1644,13 @@ class CompactTest(IsolatedTest):
                 with self.subTest(indexes=indexes):
                     self.assertEqual((result["provider_calls"], len(server.requests)), (1, i + 1))
                     (stored, mode, limited), = self.ws.query("SELECT brief_json,mode,limited FROM briefs WHERE project_id=1")
-                    fallback = "schema_invalid" in filtered
-                    self.assertEqual(mode, "fallback" if fallback else "external")
-                    self.assertEqual(result["reasons"], {"E_CANDIDATE_INVALID": 1} if fallback else {})
+                    invalid = "schema_invalid" in filtered
+                    self.assertEqual(mode, "external")
+                    self.assertEqual(result["items"][0]["action"], "skip" if invalid else "external")
+                    self.assertEqual(result["reasons"], {"E_CANDIDATE_INVALID": 1} if invalid else {})
                     self.assertEqual(result["filtered_reasons"], filtered)
+                    if invalid:
+                        self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=1"), before)
                     self.assertEqual([r["project"] for r in json.loads(stored)["workstreams"]], expected)
                     self.assertEqual(bool(limited), len(expected) < len(keys))
 
@@ -1790,8 +1997,8 @@ class CompactTest(IsolatedTest):
         p, q = [self.project(con, f"budget-profile-{i}") for i in range(2)]
         portrait = "我长期使用" + "端" * 245 + "。"
         self.add(con, local, p, portrait, kind=Kind.PREFERENCE)
-        self.add(con, local, p, *[f"必须核对独立规范 {j}。" for j in range(4)])
-        self.add(con, local, q, *[f"必须遵守长期说明 {j}。" for j in range(5)])
+        self.add(con, local, p, *[f"必须核对独立规范 {j}。" for j in range(9)])
+        self.add(con, local, q, *[f"必须遵守长期说明 {j}。" for j in range(10)])
         with HTTPStub() as server:
             server.respond = valid_response
             cfg = self.external(server)
@@ -1803,7 +2010,7 @@ class CompactTest(IsolatedTest):
             self.assertEqual((result["provider_calls"], result["retired"]), (3, 0))
             packets = [request_body(req[3]) for req in server.requests]
             self.assertEqual([p["scope"] for p in packets], ["project", "project", "global"])
-            self.assertEqual([p["max_retirements"] for p in packets], [1, 1, 0])
+            self.assertEqual([p["max_retirements"] for p in packets], [2, 2, 0])
             self.assertEqual([f["text"] for f in packets[-1]["facts"]], [portrait])
             self.assertEqual(self.ws.query("SELECT reserved_in FROM usage_ledger ORDER BY id"),
                              [(int(req[2]["Content-Length"]),) for req in server.requests])
@@ -1821,7 +2028,7 @@ class CompactTest(IsolatedTest):
         cfg, con = self.memory()
         alpha, beta = (self.project(con, label) for label in ("alpha", "beta"))
         for p in (alpha, beta):
-            self.add(con, cfg, p, *(f"合格规范 {i}" for i in range(5)))
+            self.add(con, cfg, p, *(f"合格规范 {i}" for i in range(10)))
         with HTTPStub() as server:
             server.respond = valid_response
             cfg = self.external(server, budget={"daily_calls": 1})
@@ -2016,23 +2223,80 @@ class CompactTest(IsolatedTest):
             for project in small_projects:
                 self.add(con, cfg, project, "完整短信息甲", "剩余内容" * 11)
             expected = {x["project_key"] for x in [p, *small_projects]}
-            cfg = self.external(server, max_input_tokens=3400)
+            cfg = self.external(server, max_input_tokens=3720)
             global_report = self.run_compact(con, cfg, TICK + 1, selected=1, force=True)
             self.assertEqual((global_report["provider_calls"], global_report["retired"]), (1, 0))
             sent = request_body(server.requests[-1][3])
             self.assertEqual({x["project"] for x in sent["projects"]}, expected)
             self.assertTrue(global_report["items"][0]["limited"])
-            self.assertLessEqual(int(server.requests[-1][2]["Content-Length"]), 3400)
+            self.assertLessEqual(int(server.requests[-1][2]["Content-Length"]), 3720)
             for entry in sent["projects"]:
                 if entry["project"] != p["project_key"]:
                     self.assertNotIn("剩余内容" * 11, entry["brief"]["architecture"])
             count = len(server.requests)
             cfg = self.external(server, max_input_tokens=1400)
-            fallback = self.run_compact(con, cfg, TICK + 2, selected=1, force=True)
-            self.assertEqual((fallback["provider_calls"], fallback["reasons"], fallback["fallback"]), (0, {"input_limit": 1}, 1))
+            before = self.ws.query("SELECT * FROM briefs WHERE project_id=1")
+            blocked = self.run_compact(con, cfg, TICK + 2, selected=1, force=True)
+            self.assertEqual((blocked["provider_calls"], blocked["reasons"], blocked["fallback"]), (0, {"input_limit": 1}, 0))
+            self.assertEqual(blocked["items"][0]["action"], "skip")
+            self.assertEqual(self.ws.query("SELECT * FROM briefs WHERE project_id=1"), before)
             self.assertEqual(len(server.requests), count)
             brief, = self.ws.query("SELECT brief_json FROM briefs WHERE project_id=1")
             self.assertEqual({x["project"] for x in json.loads(brief[0])["workstreams"]}, expected)
+
+    def test_retired_source_in_new_project_body_is_not_reused_in_global_packet(self):
+        """
+        合法淘汰后可显示原候选，但全局只外发当前事实，不复用仍含已淘汰原文的正文。
+
+        @return 无。
+        """
+        from easy_memory.briefs import collect_inputs
+
+        cfg, con = self.memory()
+        source = self.source()
+        old = "发布必须核对旧审批规则。"
+        target = "发布必须核对新版审批规则。"
+        source.thread("independent-old", at=AT - 5, text=old)
+        source.thread("independent-kept", text="发布必须核对独立验收记录。")
+        scan(con, cfg, TICK - 3)
+        scan(con, cfg, TICK - 2)
+        self.assertEqual(distill(con, cfg, TICK - 1, clock=lambda: TICK - 1)["facts_created"], 2)
+        project = con.execute("SELECT * FROM projects WHERE external_id='fixture-project'").fetchone()
+        pid = project["id"]
+        self.add(con, cfg, project, target, "保留当前的合成记录。")
+        before = collect_inputs(con, cfg, TICK)[pid].source_hash
+
+        with HTTPStub() as server:
+            def respond(payload):
+                """
+                仅对项目返回合法替代关系和仍引用旧事实的正式候选。
+
+                @param payload 本次 loopback 的完整请求。
+                @return 实际送入校验器的响应字节。
+                """
+                packet = request_body(payload)
+                if packet["scope"] == "global":
+                    return completion(candidate(packet))
+                aliases = {f["text"]: f["id"] for f in packet["facts"]}
+                result = candidate(packet, [{"old_id": aliases[old], "replaced_by": aliases[target]}])
+                result["brief"] = {**PROJECT_BODY, "architecture": old}
+                return completion(result)
+
+            server.respond = respond
+            cfg = self.external(server)
+            report = self.run_compact(con, cfg, selected=pid, force=True)
+            self.assertEqual((report["refreshed"], report["provider_calls"], report["retired"]), (2, 2, 1))
+            item = collect_inputs(con, cfg, TICK)[pid]
+            self.assertEqual(item.body["architecture"], old)
+            self.assertEqual(item.stored["source_hash"], before)
+            self.assertFalse(item.matches_input)
+            self.assertEqual(self.ws.query("SELECT f.body FROM brief_baseline b JOIN facts f ON f.id=b.fact_id WHERE b.project_id=? AND f.status<>'active'",
+                                           (pid,)), [])
+            self.assertEqual(self.ws.query("SELECT count(*) FROM brief_baseline WHERE project_id=?", (pid,)), [(3,)])
+            packet = request_body(server.requests[-1][3])
+            self.assertEqual(packet["scope"], "global")
+            self.assertNotIn(old, server.requests[-1][3]["messages"][1]["content"])
+            self.assertIn(target, packet["projects"][0]["brief"]["architecture"])
 
     def test_automatic_retirements_are_atomic_and_independent_of_manual_chain(self):
         """
@@ -2076,7 +2340,7 @@ class CompactTest(IsolatedTest):
             con.execute("CREATE TRIGGER fail_retirement BEFORE INSERT ON briefs WHEN NEW.project_id<>1 "
                         "BEGIN SELECT RAISE(ABORT,'fixture'); END")
             with self.assertRaises(EmemError) as failed:
-                self.run_compact(con, cfg, selected=p["id"])
+                self.run_compact(con, cfg, selected=p["id"], force=True)
             self.assertEqual(failed.exception.code, "E_STORAGE")
             self.assertEqual([self.ws.query(sql) for sql in statements], before)
             self.assertEqual(self.ws.query("SELECT state,used_in,used_out,error_code FROM usage_ledger"),
@@ -2084,7 +2348,7 @@ class CompactTest(IsolatedTest):
             self.assertEqual(len(server.requests), 1)
             con.execute("DROP TRIGGER fail_retirement")
 
-            result = self.run_compact(con, cfg, selected=p["id"])
+            result = self.run_compact(con, cfg, selected=p["id"], force=True)
             self.assertEqual((result["provider_calls"], result["retired"], result["refreshed"]), (2, 2, 2))
         target_i, = self.ws.query("SELECT id FROM facts WHERE public_id=?", (target,))
         self.assertEqual(self.ws.query("SELECT old_id,replaced_by FROM fact_retirements ORDER BY old_id"),
@@ -2158,7 +2422,7 @@ class CompactTest(IsolatedTest):
             with patch.object(OpenAICompatibleDistiller, "generate", revoke):
                 denied = compact(con, cfg, TICK + 2, selected=p["id"], force=True, clock=lambda: tick[0])
             self.assertEqual((denied["reasons"], denied["refreshed"], denied["retired"], denied["provider_calls"]),
-                             ({"snapshot_changed": 1}, 0, 0, 1))
+                             ({"snapshot_changed": 2}, 0, 0, 1))
             cfg = self.external(server)
             con.execute("CREATE TRIGGER fail_store BEFORE INSERT ON briefs WHEN NEW.project_id<>1 BEGIN SELECT RAISE(ABORT,'fixture'); END")
             with self.assertRaises(EmemError) as failed:
@@ -2377,7 +2641,8 @@ class CompactTest(IsolatedTest):
             manager = BudgetManager(con, cfg)
             server.body = completion("{invalid")
             invalid = self.run_compact(con, cfg, TICK + 1, selected=p["id"], force=True)
-            self.assertEqual(invalid["reasons"], {"E_CANDIDATE_INVALID": 2})
+            self.assertEqual(invalid["reasons"], {"E_CANDIDATE_INVALID": 1})
+            self.assertEqual(self.run_compact(con, cfg, TICK + 1, selected=1, force=True)["reasons"], {"E_CANDIDATE_INVALID": 1})
             self.assertFalse(invalid["degraded"])
             self.assertEqual(manager.circuit_state(TICK + 1, model="fixture-model")["failures"], 0)
             second = job(con, 2)
@@ -2387,14 +2652,17 @@ class CompactTest(IsolatedTest):
                 manager.settle_entry(entry, TICK + 2, None, "E_PROVIDER_RATE_LIMIT")
             server.status, server.body = 503, b""
             broken = self.run_compact(con, cfg, TICK + 3, selected=p["id"], force=True)
-            self.assertEqual(broken["reasons"], {"E_PROVIDER_HTTP": 2})
+            self.assertEqual(broken["reasons"], {"E_PROVIDER_HTTP": 1})
+            self.assertEqual(self.run_compact(con, cfg, TICK + 3, selected=1, force=True)["reasons"], {"E_PROVIDER_HTTP": 1})
             circuit = manager.circuit_state(TICK + 4, model="fixture-model")
             self.assertEqual((circuit["open"], circuit["failures"], circuit["until"]), (True, 3, "2026-01-01T01:21:40.013+00:00"))
             self.assertTrue(manager.circuit_state(TICK + 3 + 3_600_000 - 1, model="fixture-model")["open"])
             self.assertFalse(manager.circuit_state(TICK + 3 + 3_600_000, model="fixture-model")["open"])
             self.add(con, cfg, p, "新输入也要等冷却", at=TICK + 5)
             blocked = self.run_compact(con, cfg, TICK + 5, selected=p["id"], force=True)
-            self.assertEqual((blocked["provider_calls"], blocked["reasons"]), (0, {"circuit_open": 2}))
+            self.assertEqual((blocked["provider_calls"], blocked["reasons"]), (0, {"circuit_open": 1}))
+            blocked_global = self.run_compact(con, cfg, TICK + 5, selected=1, force=True)
+            self.assertEqual((blocked_global["provider_calls"], blocked_global["reasons"]), (0, {"circuit_open": 1}))
 
             con.execute("UPDATE distill_jobs SET state='fallback',finished_at=? WHERE id IN (?,?)", (TICK + 2, first, second))
             self.source().thread("blocked-stage-one", text="发布必须核对熔断期间的本地规则。")

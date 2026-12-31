@@ -36,12 +36,50 @@ def enabled_projects(con, config: Config):
                  if not project_ignored(config.source["ignore_projects"], p["external_id"], p["name"], p["root"]))
 
 
-def register_project(con, ref: ProjectRef) -> int:
+def invalidate_project_briefs(con, project, config: Config | None, *, restored: bool = False) -> None:
+    """
+    项目边界变化只清理受影响的正文；恢复可见时按恢复前的排除范围核实全局正文。
+
+    @param con 已更新项目边界的写事务。
+    @param project 被更新项目的内部 ID 与匿名键。
+    @param config 当前可见性规则；缺省时无法证明全局已按该规则重建。
+    @param restored 是否在原目录从禁用恢复可见。
+    @return 无。
+    """
+    pid = project["id"]
+    invalidate_briefs(con, {pid}, include_global=False)
+    row = con.execute("""
+        SELECT b.source_hash, EXISTS(SELECT 1 FROM facts WHERE project_id=?) AS had_facts,
+               EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(b.brief_json) THEN b.brief_json END,'$.workstreams') w
+                      WHERE json_extract(CASE WHEN w.type='object' THEN w.value END,'$.project')=?) AS has_entry
+        FROM briefs b WHERE b.project_id=1 AND b.brief_json IS NOT NULL
+        """, (pid, project["project_key"])).fetchone()
+    if row is None or not (row["had_facts"] or row["has_entry"]):
+        return
+
+    if config is not None and not row["has_entry"]:
+        from .briefs import global_visibility_scope
+
+        visible = {p["id"] for p in enabled_projects(con, config)}
+        scope, hidden = global_visibility_scope(con, visible - {pid} if restored else visible)
+        if pid in hidden and row["source_hash"].startswith(scope):
+            if restored and len(hidden) > 1:
+                # 仍有隐藏项目时保留其排除证明，不把旧正文标成已融合恢复后的材料。
+                current_scope, _ = global_visibility_scope(con, visible)
+                checksum = current_scope + row["source_hash"][len(scope):]
+                con.execute("UPDATE briefs SET source_hash=? WHERE project_id=1", (checksum,))
+            return
+
+    invalidate_briefs(con, {1}, include_global=False)
+
+
+def register_project(con, ref: ProjectRef, *, config: Config | None = None) -> int:
     """
     幂等登记已验证的作用域，目录名使用确定性的匿名 key。
 
     @param con 当前写事务连接。
     @param ref 已校验的来源项目。
+    @param config 项目边界变化时核实全局正文的当前可见性规则。
     @return 数据库内部项目 ID。
     """
     previous = con.execute("SELECT * FROM projects WHERE source=? AND external_id=?",
@@ -52,7 +90,9 @@ def register_project(con, ref: ProjectRef) -> int:
         enabled = int(ref.excluded is None)
         if (label, root, enabled) != (previous["name"], previous["root"], previous["enabled"]):
             con.execute("UPDATE projects SET name=?,root=?,enabled=? WHERE id=?", (label, root, enabled, previous["id"]))
-            invalidate_briefs(con, {previous["id"]})
+            if (root, enabled) != (previous["root"], previous["enabled"]):
+                restored = root == previous["root"] and previous["enabled"] == 0 and enabled == 1
+                invalidate_project_briefs(con, previous, config, restored=restored)
             bump_revision(con)
         return previous["id"]
     key_hash = hashlib.sha256((ref.source + "\0" + ref.external_id).encode()).hexdigest()
@@ -95,7 +135,7 @@ def unindex_fact(con, fact_id: int) -> None:
 
 def apply_retirements(con, project: int, retirements: tuple[Retirement, ...], now: int) -> None:
     """
-    在正式整理事务内关闭旧事实和查询索引，保留证据及人工链。
+    在正式整理事务内关闭旧事实和查询索引，保留证据及人工链；自动替代不强制清空旧简报。
 
     @param con 当前 Stage 2 短事务。
     @param project 本次被整理的内部项目 ID。
@@ -122,7 +162,7 @@ def apply_retirements(con, project: int, retirements: tuple[Retirement, ...], no
 
 def expire_facts(con, now: int) -> int:
     """
-    实体化到期状态，只清空依赖这些事实或无法排除依赖的简报。
+    实体化自然到期并退出召回；简报是否归零按当前可见窗口统一判断。
 
     @param con 当前写事务连接。
     @param now UTC 毫秒。
@@ -137,17 +177,6 @@ def expire_facts(con, now: int) -> int:
     for fact_id in ids:
         unindex_fact(con, fact_id)
 
-    # 正式基线只追踪本作用域；临时正文和全局对子项目的依赖按生成时间保守排除。
-    affected = {row[0] for row in con.execute("""
-        SELECT DISTINCT b.project_id FROM facts f JOIN briefs b ON b.project_id IN (f.project_id,1)
-        WHERE f.id IN (SELECT value FROM json_each(?)) AND b.brief_json IS NOT NULL
-          AND (f.project_id<>1 OR f.kind IN ('preference','rule'))
-          AND (b.mode<>'provisional' AND EXISTS(SELECT 1 FROM brief_baseline x
-                                               WHERE x.project_id=b.project_id AND x.fact_id=f.id)
-               OR (f.expires_at>b.generated_at AND (b.mode='provisional' OR f.project_id<>b.project_id
-                   OR NOT EXISTS(SELECT 1 FROM brief_baseline x WHERE x.project_id=b.project_id))))
-        """, (canonical_json(ids),))}
-    invalidate_briefs(con, affected, include_global=False)
     bump_revision(con)
     return len(ids)
 
@@ -220,7 +249,7 @@ def _preference_evidence(events, consumed: set[str], *, clean_only: bool):
 
 def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     """
-    撤证后以已绑定的有效真人关联重评自动事实，不按事实来源重新推断关联语义。
+    撤证后重评活跃自动事实，同时使可能引用已自然老化事实的历史正文失效。
 
     @param con 当前写事务。
     @param event_id 失效或清空的证据 ID。
@@ -230,11 +259,14 @@ def _reassess(con, event_id: int, now: int, *, forgotten: bool = False) -> None:
     """
     affected = con.execute("""
         SELECT f.id,f.project_id,f.kind,f.origin,f.status,f.digest,f.body
-        FROM facts f JOIN fact_evidence x ON x.fact_id=f.id WHERE x.event_id=? AND f.status IN ('active','review')
+        FROM facts f JOIN fact_evidence x ON x.fact_id=f.id
+        WHERE x.event_id=? AND f.status IN ('active','review','expired','superseded')
         """, (event_id,)).fetchall()
     for fact in affected:
+        if fact["status"] not in {"active", "review"} or fact["origin"] == "manual":
+            continue
         preference = fact["kind"] == Kind.PREFERENCE
-        if fact["origin"] == "manual" or (preference and fact["status"] == "review"):
+        if preference and fact["status"] == "review":
             continue
 
         remaining = con.execute("""
@@ -324,8 +356,6 @@ def _insert(con, project: int, kind: Kind, body: str, checksum: str, evidence, n
     con.executemany("INSERT INTO fact_evidence(fact_id,event_id) VALUES(?,?)", ((fact_id, e) for e in evidence))
     if status == "active":
         index_fact(con, fact_id, body)
-        if project != 1 or kind in {Kind.PREFERENCE, Kind.RULE}:
-            invalidate_briefs(con, {project})
     bump_revision(con)
     return public_id
 
@@ -381,6 +411,26 @@ def _tombstoned(con, project: int, target: str, checksum: str) -> bool:
                        (project, target, checksum)).fetchone() is not None
 
 
+def _clear_briefs_before_add(con, config: Config, project: int, now: int) -> None:
+    """
+    在新输入写入前清除已归零的项目或全局旧正文，避免新事实让旧正文重新可读。
+
+    @param con 本次写入所在的事务。
+    @param config 提交时的作用域可见性。
+    @param project 本次写入的内部项目 ID。
+    @param now 用于简报有效性和滚动窗口的提交时刻。
+    @return 无。
+    """
+    scopes = {pid for (pid,) in con.execute("""
+        SELECT project_id FROM briefs WHERE project_id IN (1,?) AND (brief_json IS NOT NULL OR pending_global=1)
+        """, (project,))}
+    if scopes:
+        from .briefs import clear_empty_briefs, collect_inputs
+
+        inputs = collect_inputs(con, config, now)
+        clear_empty_briefs(con, (inputs[pid] for pid in scopes & inputs.keys()))
+
+
 def add_fact(con, config: Config, project, kind: Kind, body: str, now: int, expiry: int | None = None) -> dict:
     """
     在同一项目内幂等人工补录；事实及其直接证据一起提交。
@@ -404,6 +454,9 @@ def add_fact(con, config: Config, project, kind: Kind, body: str, now: int, expi
                            (pid, checksum)).fetchone()
     if existing:
         return {"public_id": existing[0], "created": False}
+
+    if pid != 1 or kind in {Kind.PREFERENCE, Kind.RULE}:
+        _clear_briefs_before_add(con, config, pid, now)
     event = _manual_evidence(con, text, now)
     public_id = _insert(con, pid, kind, text, checksum, (event,), now, occurred=now,
                         status="active", origin="manual", expiry=expiry)
@@ -501,11 +554,12 @@ def forget_fact(con, public_id: str, now: int) -> dict:
     return {"forgotten_versions": len(chain), "tombstones": count}
 
 
-def insert_candidates(con, project: int, job: int, candidates, origin: str, now: int) -> int:
+def insert_candidates(con, config: Config, project: int, job: int, candidates, origin: str, now: int) -> int:
     """
-    提交校验后的自动事实，保证来源未撤回且人工决定不被自动回灌覆盖。
+    提交校验后的自动事实，在新增有效输入前清理已归零的简报。
 
     @param con 当前写事务。
+    @param config 本次提交使用的可见性规则。
     @param project 任务已确认的内部项目 ID。
     @param job 当前任务 ID。
     @param candidates 核心校验通过的事实候选。
@@ -515,6 +569,7 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
     """
     expire_facts(con, now)
     created = 0
+    checked_briefs = False
     for fact in candidates:
         checksum = _fact_digest(fact.kind, fact.text)
         if _tombstoned(con, project, "fact", checksum):
@@ -550,7 +605,6 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
             added = con.executemany("INSERT OR IGNORE INTO fact_evidence VALUES(?,?)",
                                     ((prior["id"], e["id"]) for e in evidence)).rowcount
             if added:
-                invalidate_briefs(con, {project})
                 bump_revision(con)
             continue
 
@@ -578,6 +632,10 @@ def insert_candidates(con, project: int, job: int, candidates, origin: str, now:
                             and NEGATION.sub("", body, count=1).strip() == NEGATION.sub("", old_body, count=1).strip()):
                         status = "review"
                         break
+
+        if status == "active" and not checked_briefs and (project != 1 or fact.kind in {Kind.PREFERENCE, Kind.RULE}):
+            _clear_briefs_before_add(con, config, project, now)
+            checked_briefs = True
         _insert(con, project, fact.kind, fact.text, checksum, (e["id"] for e in evidence), now,
                 occurred=occurred, status=status, origin=origin, expiry=None, job=job,
                 supersedes=predecessor[0] if predecessor is not None else None)

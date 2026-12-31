@@ -130,6 +130,15 @@ class OpenAICompatibleTest(IsolatedTest):
                         self.assertEqual(refused.exception.code, "E_PROVIDER_RESPONSE")
                         self.assertEqual((refused.exception.usage.input_tokens, refused.exception.usage.output_tokens), (42, 7))
             self.assertEqual(len(server.requests), 10)
+            packet = CompactPacket("global")
+            server.body = SUCCESS
+            api.generate(packet, cfg.limits)
+            _, _, headers, payload = server.requests[-1]
+            prompt = payload["messages"][0]["content"]
+            for instruction in ("长期用户画像与项目索引地图", "定位、阶段和核心关键词", "同一 summary 内按独立议题换行",
+                                "项目技术实现方案、表名、开关名、单号、提交 hash、日志及具体参数数值"):
+                self.assertIn(instruction, prompt)
+            self.assertEqual(api.request_units(packet, cfg.limits), int(headers["Content-Length"]))
 
     def test_eligible_new_project_and_extra_body_admission(self):
         """
@@ -234,9 +243,10 @@ class OpenAICompatibleTest(IsolatedTest):
                     self.assertEqual(reply["distill"]["provider_calls"], 1)
                     self.assertEqual(reply["distill"]["facts_created"], 1)
                     self.assertEqual(reply["render"]["revision"], reply["render"]["rendered_revision"])
-                    self.assertEqual(len(server.requests), i)
+                    self.assertEqual(reply["compact"]["provider_calls"], int(i == 1))
+                    self.assertEqual(len(server.requests), i + 1)
                     self.assertTrue(any(text in path.read_text() for path in (w.home / "views/projects").glob("*/INDEX.md")))
-        self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger ORDER BY id"), [("unknown", "E_PROVIDER_RESPONSE")] * 2)
+        self.assertEqual(w.query("SELECT state,error_code FROM usage_ledger ORDER BY id"), [("unknown", "E_PROVIDER_RESPONSE")] * 3)
         self.assertEqual(w.query("SELECT state FROM distill_jobs ORDER BY id"), [("fallback",)] * 2)
 
     def test_provider_accepts_uncited_references_and_redacts_private_paths(self):

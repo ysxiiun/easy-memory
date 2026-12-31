@@ -108,8 +108,10 @@ def main() -> int:
         preview, raw = run("compact", "--dry-run", "--force")
         assert preview["due"] == 2 and preview["refreshed"] == preview["estimated_provider_calls"] == 0
         assert len(raw) <= 16000 and w.snapshot() == before
-        assert run("compact")[0]["provisional"] == 2
+        initial = run("compact")[0]
+        assert (initial["provisional"], initial["refreshed"]) == (1, 1)
         assert run("brief", "--project", key)[0]["mode"] == "provisional"
+        assert run("brief", "--global")[0]["mode"] == "local"
         assert w.query("SELECT count(*) FROM brief_baseline") == [(0,)]
         compacted = run("compact", "--force")[0]
         assert compacted["refreshed"] == 2 and compacted["provider_calls"] == 0
